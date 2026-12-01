@@ -934,11 +934,16 @@ impl EventBus {
         let thread: Value = serde_json::from_str(&thread).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?;
-        // Forked run histories require recursive inherited timeline assembly.
-        // Do not return a snapshot that silently omits that conversation.
-        if thread["forkedFrom"]["type"] == "run" && thread["lineage"]["sideChat"] != true {
-            return Err(BusError::InvalidSequence);
-        }
+        // A run fork shows its ancestors' history through the fork point ahead of
+        // its own items; a missing ancestor fails the load rather than silently
+        // omitting that conversation.
+        let inherited = if thread["forkedFrom"]["type"] == "run" && thread["lineage"]["sideChat"] != true {
+            crate::mcp_thread_read::inherited_rows(&db, id, &thread).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+            })?
+        } else {
+            Vec::new()
+        };
         let seq = event_store::latest_thread_sequence(&db, Some(id))?;
         let queries = [
             ("runs", "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=?1 ORDER BY ordinal"),
@@ -983,7 +988,8 @@ impl EventBus {
         let runs = projection["runs"].as_array().unwrap();
         let attempts = projection["attempts"].as_array().unwrap();
         let items = projection["turnItems"].as_array().unwrap();
-        let visible: Vec<Value> = items.iter().filter(|item| {
+        let inherited = inherited.into_iter().map(|(item, visibility, source)| json!({"visibility":visibility,"sourceThreadId":source,"sourceItemId":item["id"],"item":item}));
+        let visible: Vec<Value> = inherited.chain(items.iter().filter(|item| {
             let run_id = item["runId"].as_str();
             let status = runs.iter().find(|r| r["id"].as_str() == run_id && run_id.is_some()).and_then(|r| r["status"].as_str());
             if status == Some("rolled_back") || (item["type"] == "user_message" && item["inputIntent"] == "queued_turn" && matches!(status, Some("queued" | "cancelled"))) { return false; }
@@ -993,7 +999,7 @@ impl EventBus {
                 if superseded && !requested { return false; }
             }
             true
-        }).enumerate().map(|(position,item)| json!({"position":position,"visibility":"local","sourceThreadId":item["threadId"],"sourceItemId":item["id"],"item":item})).collect();
+        }).map(|item| json!({"visibility":"local","sourceThreadId":item["threadId"],"sourceItemId":item["id"],"item":item}))).enumerate().map(|(position, mut row)| { row["position"] = json!(position); row }).collect();
         projection["visibleTurnItems"] = json!(visible);
         Ok(Some((seq, projection)))
     }
@@ -1222,6 +1228,51 @@ mod tests {
         assert_eq!(snapshot["turnItems"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["visibleTurnItems"].as_array().unwrap().len(), 1);
         assert_eq!(snapshot["visibleTurnItems"][0]["sourceItemId"], "visible");
+    }
+    #[test]
+    fn run_fork_snapshot_inherits_parent_history_through_fork_point() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::migrations::run_ported_migrations(&mut db).unwrap();
+        for (id, payload) in [
+            ("parent", r#"{"id":"parent","updatedAt":"a","createdAt":"a"}"#),
+            ("fork", r#"{"id":"fork","updatedAt":"b","createdAt":"b","forkedFrom":{"type":"run","threadId":"parent","runId":"r1"}}"#),
+        ] {
+            db.execute("INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json) VALUES (?1,'p','title','codex','full-access','default','a','a',?2)", rusqlite::params![id, payload]).unwrap();
+        }
+        for (run, thread, ordinal) in [("r1", "parent", 1), ("r2", "parent", 2), ("f1", "fork", 1)] {
+            db.execute("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) VALUES (?1,?2,?3,'codex','completed','a',?4)", rusqlite::params![run, thread, ordinal, format!(r#"{{"id":"{run}","status":"completed"}}"#)]).unwrap();
+        }
+        for (item, thread, run, ordinal) in [
+            ("before", "parent", "r1", 1),
+            ("after", "parent", "r2", 2),
+            ("own", "fork", "f1", 1),
+        ] {
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES (?1,?2,?3,?4,'assistant_message','completed','a',?5)", rusqlite::params![item, thread, run, ordinal, format!(r#"{{"id":"{item}","threadId":"{thread}","runId":"{run}","type":"assistant_message"}}"#)]).unwrap();
+        }
+        let bus = EventBus::new(db, 8);
+        let (_, snapshot) = bus.thread_snapshot("fork").unwrap().unwrap();
+        let rows: Vec<(String, String, String, i64)> = snapshot["visibleTurnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["sourceItemId"].as_str().unwrap().to_owned(),
+                    row["visibility"].as_str().unwrap().to_owned(),
+                    row["sourceThreadId"].as_str().unwrap().to_owned(),
+                    row["position"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("before".into(), "inherited".into(), "parent".into(), 0),
+                ("turn-item:fork:fork".into(), "synthetic".into(), "parent".into(), 1),
+                ("own".into(), "local".into(), "fork".into(), 2),
+            ]
+        );
+        assert_eq!(snapshot["turnItems"].as_array().unwrap().len(), 1);
     }
     #[tokio::test]
     async fn replay_and_live_are_ordered_and_rollback_is_invisible() {
