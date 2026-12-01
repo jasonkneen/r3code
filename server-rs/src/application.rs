@@ -538,6 +538,53 @@ fn issued_asset(issued: crate::attachment_asset::IssuedAssetUrl) -> Value {
     value
 }
 
+/// The wire form of one thread event on a subscribeThread stream.
+fn thread_event_item(event: crate::event_store::StoredEvent) -> Value {
+    let mut e = event.event;
+    if e.event_type == "context-handoff.updated" {
+        crate::context_handoff::project_for_wire(&mut e.payload);
+    }
+    let mut item = json!({"kind":"event","sequence":event.sequence,"event":{"id":e.id,"threadId":e.stream_id,"type":e.event_type,"occurredAt":e.occurred_at,"payload":e.payload}});
+    if let Some(instance) = e.metadata.get("providerInstanceId").filter(|v| !v.is_null()) {
+        item["event"]["providerInstanceId"] = instance.clone();
+    }
+    item
+}
+
+/// Catch a subscription up after its broadcast receiver lagged: replay the thread's
+/// events after `cursor`, or send a fresh snapshot when the gap is too large to replay.
+/// Shell streams read their deltas from the projection by cursor, so they only resume.
+fn resync_after_lag(
+    bus: &crate::event_bus::EventBus,
+    identities: &crate::repository_identity::RepositoryIdentityCache,
+    shell: bool,
+    thread_id: Option<&str>,
+    cursor: &mut i64,
+) -> Result<Vec<Value>, String> {
+    if shell {
+        let Some((seq, mut deltas)) = bus.shell_resume(*cursor).map_err(|e| format!("{e:?}"))? else {
+            return Err(format!("shell cannot resume from {cursor}"));
+        };
+        *cursor = seq;
+        for delta in &mut deltas {
+            if delta["kind"] == "project.updated" {
+                enrich_project_identity(identities, &mut delta["project"]);
+            }
+        }
+        return Ok(deltas);
+    }
+    let id = thread_id.ok_or("thread subscription without a thread id")?;
+    if let Some((seq, events)) = bus.thread_resume(id, *cursor).map_err(|e| format!("{e:?}"))? {
+        *cursor = seq;
+        return Ok(events.into_iter().map(thread_event_item).collect());
+    }
+    let Some((seq, projection)) = bus.thread_snapshot(id).map_err(|e| format!("{e:?}"))? else {
+        return Err(format!("thread {id} not found"));
+    };
+    *cursor = seq;
+    Ok(vec![json!({"kind":"snapshot","snapshotSequence":seq,"projection":projection})])
+}
+
 fn enrich_project_identity(
     cache: &crate::repository_identity::RepositoryIdentityCache,
     project: &mut Value,
@@ -796,11 +843,14 @@ impl RpcApplication for Application {
                     Json(json!({ "_tag": "EnvironmentResourceNotFoundError", "message": "Thread not found" })),
                 )
                     .into_response(),
-                Err(_) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "_tag": "OrchestrationV2GetThreadProjectionError", "threadId": thread_id, "message": "Failed to load orchestration V2 thread" })),
-                )
-                    .into_response(),
+                Err(error) => {
+                    eprintln!("[thread-load] bounded snapshot {thread_id} failed: {error:?}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "_tag": "OrchestrationV2GetThreadProjectionError", "threadId": thread_id, "message": "Failed to load orchestration V2 thread" })),
+                    )
+                        .into_response()
+                }
             }
         })
     }
@@ -4419,6 +4469,7 @@ impl RpcApplication for Application {
                 return;
             };
             if !shell && thread_id.is_none() {
+                eprintln!("[thread-load] subscribeThread without a threadId");
                 let _ = tx.send(Err(fail())).await;
                 return;
             }
@@ -4427,6 +4478,7 @@ impl RpcApplication for Application {
                 Some(v) => match v.as_i64().filter(|v| *v >= 0) {
                     Some(n) => Some(n),
                     None => {
+                        eprintln!("[thread-load] invalid afterSequence {v}");
                         let _ = tx.send(Err(fail())).await;
                         return;
                     }
@@ -4434,7 +4486,8 @@ impl RpcApplication for Application {
             };
             let (_, mut live) = match bus.subscribe_application() {
                 Ok(v) => v,
-                Err(_) => {
+                Err(error) => {
+                    eprintln!("[thread-load] subscribe_application failed: {error:?}");
                     let _ = tx.send(Err(fail())).await;
                     return;
                 }
@@ -4610,7 +4663,27 @@ impl RpcApplication for Application {
                     }
                     event = live.recv() => match event {
                         Ok(e) => e,
-                        Err(_) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            // A busy thread can outrun the bounded broadcast channel. The
+                            // projection is durable, so catch up from the cursor instead of
+                            // failing the stream.
+                            eprintln!("[thread-load] subscribe lagged by {skipped} events; resyncing from {cursor}");
+                            match resync_after_lag(&bus, &identities, shell, thread_id.as_deref(), &mut cursor) {
+                                Ok(items) => {
+                                    if !items.is_empty() && tx.send(Ok(items)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("[thread-load] resync after lag failed: {error}");
+                                    let _ = tx.send(Err(fail())).await;
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("[thread-load] live stream closed: {error:?}");
                             let _ = tx.send(Err(fail())).await;
                             return;
                         }
@@ -4625,7 +4698,8 @@ impl RpcApplication for Application {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let (seq, mut deltas) = match bus.shell_resume(cursor) {
                         Ok(Some(v)) => v,
-                        _ => {
+                        other => {
+                            eprintln!("[thread-load] shell_resume from {cursor} failed: {:?}", other.map(|_| ()));
                             let _ = tx.send(Err(fail())).await;
                             return;
                         }
@@ -4653,7 +4727,13 @@ impl RpcApplication for Application {
                             let event = match next {
                                 Err(_) => break,
                                 Ok(Ok(event)) => event,
-                                Ok(Err(_)) => {
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                                    eprintln!("[thread-load] subscribe lagged by {skipped} events while batching; resyncing");
+                                    lagged = true;
+                                    break;
+                                }
+                                Ok(Err(error)) => {
+                                    eprintln!("[thread-load] live stream closed: {error:?}");
                                     let _ = tx.send(Err(fail())).await;
                                     return;
                                 }
@@ -4672,15 +4752,23 @@ impl RpcApplication for Application {
                         }
                     }
                     cursor = batch.last().unwrap().sequence;
-                    let items = crate::event_bus::coalesce_thread_events(batch).into_iter().map(|event| {
-                        let mut e = event.event;
-                        if e.event_type == "context-handoff.updated" { crate::context_handoff::project_for_wire(&mut e.payload); }
-                        let mut item = json!({"kind":"event","sequence":event.sequence,"event":{"id":e.id,"threadId":e.stream_id,"type":e.event_type,"occurredAt":e.occurred_at,"payload":e.payload}});
-                        if let Some(instance) = e.metadata.get("providerInstanceId").filter(|v| !v.is_null()) { item["event"]["providerInstanceId"] = instance.clone(); }
-                        item
-                    }).collect();
+                    let items: Vec<Value> = crate::event_bus::coalesce_thread_events(batch).into_iter().map(thread_event_item).collect();
                     if tx.send(Ok(items)).await.is_err() {
                         return;
+                    }
+                    if lagged {
+                        match resync_after_lag(&bus, &identities, shell, thread_id.as_deref(), &mut cursor) {
+                            Ok(items) => {
+                                if !items.is_empty() && tx.send(Ok(items)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("[thread-load] resync after lag failed: {error}");
+                                let _ = tx.send(Err(fail())).await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -6798,6 +6886,89 @@ mod tests {
             }
             _ => panic!("expected domain rejection"),
         }
+    }
+    #[tokio::test]
+    async fn lagging_thread_subscription_resyncs_instead_of_failing() {
+        let (app, principal) = setup();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::migrations::run_ported_migrations(&mut db).unwrap();
+        // A tiny broadcast channel forces the subscriber to lag behind a burst.
+        let bus = EventBus::new(db, 2);
+        let app = app.with_event_bus(bus.clone());
+        crate::project_sink::create_project_ordered(
+            &bus,
+            crate::project_commands::CreateProject {
+                command_id: "p-cmd",
+                project_id: "p",
+                title: "Project",
+                workspace_root: "/work",
+                scripts: None,
+            },
+            "p-event",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap();
+        crate::thread_commands::create_thread_ordered(
+            &bus,
+            crate::thread_commands::CreateThread {
+                command_id: "t-cmd",
+                thread_id: "t",
+                project_id: "p",
+                title: "Thread",
+                model_selection: &json!({"instanceId":"codex","model":"gpt"}),
+                runtime_mode: "full-access",
+                interaction_mode: "default",
+                branch: None,
+                worktree_path: None,
+                created_by: "user",
+                creation_source: &json!("web"),
+                link_origin: None,
+                delegated_from: None,
+            },
+            "t-event",
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap();
+        let subscribe = request("orchestration.subscribeThread", json!({"threadId":"t"}));
+        let mut thread = app.stream(principal, &subscribe).unwrap();
+        let initial = thread.recv().await.unwrap().unwrap();
+        assert_eq!(initial[0]["kind"], "snapshot");
+        let mut last = 0;
+        for n in 0..20 {
+            let events = bus
+                .commit(|tx| {
+                    let event = crate::event_store::Event {
+                        id: format!("update-{n}"),
+                        aggregate_kind: "thread".into(),
+                        stream_id: "t".into(),
+                        event_type: "thread.updated".into(),
+                        occurred_at: "2026-01-01T00:00:01.000Z".into(),
+                        command_id: None,
+                        causation_event_id: None,
+                        correlation_id: None,
+                        actor_kind: "server".into(),
+                        payload: json!({"title":format!("Updated {n}")}),
+                        metadata: json!({}),
+                    };
+                    let events = crate::event_store::append(tx, &[event])?;
+                    Ok((events.last().unwrap().sequence, events))
+                })
+                .unwrap();
+            last = events;
+        }
+        let mut reached = 0;
+        while reached < last {
+            let batch = tokio::time::timeout(Duration::from_secs(5), thread.recv())
+                .await
+                .expect("stream stalled")
+                .expect("stream ended")
+                .expect("lag must resync, not fail the stream");
+            for item in batch {
+                let seq = item["sequence"].as_i64().or(item["snapshotSequence"].as_i64()).unwrap_or(0);
+                reached = reached.max(seq);
+            }
+        }
+        assert_eq!(reached, last);
     }
     #[tokio::test]
     async fn shell_and_thread_subscriptions_capture_snapshots_and_live_changes() {
