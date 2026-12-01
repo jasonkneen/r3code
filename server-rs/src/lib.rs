@@ -131,6 +131,7 @@ pub mod migration_074_078;
 pub mod migration_079_083;
 pub mod migration_084_089;
 pub mod migration_090_102;
+pub mod migration_103_119;
 pub mod migration_steps;
 pub mod migrations;
 pub mod orchestration_search;
