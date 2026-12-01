@@ -15,8 +15,6 @@ const CODEX_BASE: &str = "https://chatgpt.com/backend-api/wham";
 const CREDIT_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const GROK_USAGE_URL: &str = "https://api.x.ai/v1/usage";
 const GROK_CLI_VERSION: &str = "1.0.77";
-const ANTIGRAVITY_SUMMARY_URL: &str =
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
 const CREDIT_REDEEM_NAMESPACE: [u8; 16] = [
     0x6f, 0x1c, 0x2a, 0x9e, 0x2d, 0x4b, 0x4c, 0x1e, 0x9a, 0x7f, 0x3b, 0x8d, 0x5e, 0x0c, 0x1a, 0x42,
@@ -509,7 +507,9 @@ async fn read_source(http: &reqwest::Client, settings: &Value, id: &str, config:
         let Some(provider) = account.get("provider").and_then(Value::as_str) else {
             continue;
         };
-        if !matches!(provider, "codex" | "claude" | "xai" | "antigravity") {
+        // Antigravity accounts are skipped: their quota is only readable through Google's
+        // internal API with the account's OAuth token, which Antigravity's terms forbid.
+        if !matches!(provider, "codex" | "claude" | "xai") {
             continue;
         }
         accounts.push(read_account(http, hub_url, &management_key, &account, provider).await);
@@ -614,7 +614,6 @@ async fn read_account(
         "codex" => "codex",
         "claude" => "claudeAgent",
         "xai" => "grok",
-        "antigravity" => "antigravity",
         _ => provider,
     };
 
@@ -842,46 +841,6 @@ async fn read_account(
                         json!({ "checkedAt": checked_at, "windows": windows }),
                     );
                     return Value::Object(out);
-                }
-            }
-            out.insert("usageLimits".into(), fallback_limits());
-        }
-        "antigravity" => {
-            if let Some(project) = account
-                .get("project_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let headers = json!({
-                    "Authorization": "Bearer $TOKEN$",
-                    "Content-Type": "application/json",
-                    "User-Agent": format!("antigravity/{} {}", std::env::consts::OS, std::env::consts::ARCH),
-                });
-                if let Ok(body) = api_call(
-                    http,
-                    hub_url,
-                    management_key,
-                    auth_index,
-                    "POST",
-                    ANTIGRAVITY_SUMMARY_URL,
-                    &headers,
-                    Some(&json!({ "project": project })),
-                )
-                .await
-                {
-                    if let Ok(summary) = serde_json::from_str::<Value>(&body) {
-                        let windows = summary
-                            .get("windows")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        out.insert(
-                            "usageLimits".into(),
-                            json!({ "checkedAt": checked_at, "windows": windows }),
-                        );
-                        return Value::Object(out);
-                    }
                 }
             }
             out.insert("usageLimits".into(), fallback_limits());
