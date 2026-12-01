@@ -184,6 +184,8 @@ pub mod trace_writer;
 pub mod transport;
 pub mod vcs_parse;
 pub mod workspace_rpc;
+pub mod workspace_folders;
+pub mod server_small_methods;
 
 pub mod vcs_status;
 pub mod vcs_worktree;

@@ -6,7 +6,7 @@ use crate::{
     event_bus::EventBus,
     http_server::{BoxFuture, RpcApplication, RpcFailure},
     rpc::Request,
-    thread_commands::{create_thread_with_import, CreateThread},
+    thread_commands::{create_thread_with_options, CreateThread},
     transport::HttpRejection,
 };
 use axum::{
@@ -743,14 +743,8 @@ impl RpcApplication for Application {
                 };
                 match crate::pull_request_diff::read(projects, &input) {
                     Ok(value) => (200, value),
-                    Err(error) => (
-                        if error["_tag"] == "PullRequestUnavailableError" {
-                            503
-                        } else {
-                            502
-                        },
-                        error,
-                    ),
+                    // 503 rather than 502: Cloudflare swaps an origin 502 for its own page.
+                    Err(error) => (503, error),
                 }
             })
             .await
@@ -980,9 +974,11 @@ impl RpcApplication for Application {
         }
         if !crate::terminal::TerminalManager::handles(&request.tag)
             && !crate::workspace_rpc::handles(&request.tag)
+            && !crate::workspace_folders::handles(&request.tag)
             && !crate::provider_auth::handles(&request.tag)
             && !crate::provider_install::handles(&request.tag)
             && !crate::vcs_status::handles(&request.tag)
+            && !crate::server_small_methods::handles(&request.tag)
             && !matches!(
                 request.tag.as_str(),
                 "server.probe"
@@ -1230,6 +1226,15 @@ impl RpcApplication for Application {
             }
             if request.tag == "cloud.getRelayClientStatus" {
                 return Ok(resolve_relay_client_status(&secrets_dir).await);
+            }
+            if request.tag == "server.getSettings" {
+                return Ok(settings.snapshot());
+            }
+            if request.tag == "server.getProviderRuntimeModeLimits" {
+                return crate::server_small_methods::runtime_mode_limits(&settings.private_snapshot(), &request.payload);
+            }
+            if request.tag == "peerLinks.names" {
+                return crate::server_small_methods::peer_link_names(&auth.db);
             }
             if request.tag == "peerLinks.list" {
                 let links = crate::peer_links::list(&auth.db).await.map_err(|error| RpcFailure::Fail(crate::peer_links::wire_error(error)))?;
@@ -2137,10 +2142,12 @@ impl RpcApplication for Application {
                         ));
                     }
                     let workspace = path.to_string_lossy();
+                    let tracked = crate::workspace_folders::tracked_for_create(&workspace, input)
+                        .map_err(|message| RpcFailure::Fail(json!({"_tag":"ProjectMutationError","commandId":command_id,"message":message})))?;
                     let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
                     let now =
                         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    let result = crate::project_sink::create_project_ordered(
+                    let result = crate::project_sink::create_project_ordered_with_folders(
                         &bus,
                         crate::project_commands::CreateProject {
                             command_id,
@@ -2152,6 +2159,7 @@ impl RpcApplication for Application {
                                 .and_then(Value::as_array)
                                 .map(Vec::as_slice),
                         },
+                        &tracked.iter().map(crate::workspace_folders::TrackedFolder::to_json).collect::<Vec<_>>(),
                         &uuid::Uuid::new_v4().to_string(),
                         &now,
                     )
@@ -2192,14 +2200,19 @@ impl RpcApplication for Application {
                 }
                 let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let receipt = crate::project_update::dispatch(
+                let receipt = crate::workspace_folders::dispatch_project_update(
                     &bus,
                     command_id,
                     project_id,
                     &normalized,
                     &now,
                 )
-                .map_err(|_| failure("Failed to update project"))?;
+                .map_err(|error| match error {
+                    crate::workspace_folders::ProjectUpdateError::Invalid(message) => RpcFailure::Fail(
+                        json!({"_tag":"ProjectMutationError","commandId":command_id,"message":message}),
+                    ),
+                    crate::workspace_folders::ProjectUpdateError::Bus(_) => failure("Failed to update project"),
+                })?;
                 if receipt.status == "rejected" {
                     let message = receipt
                         .error
@@ -2238,6 +2251,18 @@ impl RpcApplication for Application {
                     &db,
                     &settings.snapshot(),
                 );
+            }
+            if crate::workspace_folders::handles(&request.tag) {
+                let bus = bus.ok_or_else(|| failure("Orchestration is unavailable"))?;
+                let snapshot = settings.snapshot();
+                let submodules = (request.tag == "workspace.addTaskFolderRepository")
+                    .then(|| worktree_submodule_setting(&bus, &snapshot, request.payload["repositoryPath"].as_str().unwrap_or("")))
+                    .flatten();
+                return tokio::task::spawn_blocking(move || {
+                    crate::workspace_folders::dispatch(&request.tag, &request.payload, &bus, &snapshot, submodules.as_deref())
+                })
+                .await
+                .map_err(|_| failure("Workspace worker failed"))?;
             }
             if crate::workspace_rpc::handles(&request.tag) {
                 return crate::workspace_rpc::dispatch(
@@ -2656,7 +2681,7 @@ impl RpcApplication for Application {
                 return Ok(config);
             }
             if request.tag == "server.probe" && request.payload.is_object() {
-                return Ok(json!({}));
+                return Ok(json!({"serverTime": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)}));
             }
             if request.tag == "server.getHostResources" {
                 return tokio::task::spawn_blocking(crate::host_resources::read)
@@ -3529,6 +3554,17 @@ impl RpcApplication for Application {
                     let run_id=required("runId").ok_or_else(invalid)?;
                     let text=if command_type=="queued-run.edit" {Some(payload.get("text").and_then(Value::as_str).ok_or_else(invalid)?)}else{None};
                     let context=match payload.get("context") {None=>None,Some(v) if v.is_object()=>Some(v),_=>return Err(invalid())};
+                    let model_selection=match payload.get("modelSelection") {
+                        None if command_type=="queued-run.edit" => None,
+                        Some(sel) if command_type=="queued-run.edit" => {
+                            let instance=sel.get("instanceId").and_then(Value::as_str).map(str::trim).filter(|v|!v.is_empty()&&v.len()<=64).ok_or_else(invalid)?;
+                            let model=sel.get("model").and_then(Value::as_str).map(str::trim).filter(|v|!v.is_empty()).ok_or_else(invalid)?;
+                            let mut normalized=json!({"instanceId":instance,"model":model});
+                            if let Some(options)=sel.get("options") { normalized["options"]=normalize_provider_options(options).ok_or_else(invalid)?; }
+                            Some(normalized)
+                        },
+                        _ => return Err(invalid()),
+                    };
                     let (claimed,paths)=match payload.get("attachments") {
                         None=>(None,vec![]),
                         Some(v) if command_type=="queued-run.edit"=>{
@@ -3538,7 +3574,7 @@ impl RpcApplication for Application {
                         },
                         _=>return Err(invalid()),
                     };
-                    let op=if let Some(text)=text {crate::queue_ops::QueueOp::Edit{text,attachments:claimed.as_ref(),context}}else{crate::queue_ops::QueueOp::Cancel};
+                    let op=if let Some(text)=text {crate::queue_ops::QueueOp::Edit{text,attachments:claimed.as_ref(),context,model_selection:model_selection.as_ref()}}else{crate::queue_ops::QueueOp::Cancel};
                     let result=crate::queue_ops::dispatch(&bus,command_id,thread_id,run_id,op,&now).map_err(crate::message_commands::DispatchError::from);
                     let keep=result.as_ref().is_ok_and(|r|r.receipt.status!="rejected") && claimed.as_ref().is_some_and(|claimed|bus.commit(|tx| {let stored:Option<String>=tx.query_row("SELECT m.payload_json FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id=json_extract(r.payload_json,'$.userMessageId') WHERE r.thread_id=?1 AND r.run_id=?2",rusqlite::params![thread_id,run_id],|r|r.get(0)).optional()?; Ok((stored.and_then(|s|serde_json::from_str::<Value>(&s).ok()).is_some_and(|v|v["attachments"]==*claimed),vec![]))}).unwrap_or(true));
                     if !keep {crate::attachment_store::release(&paths);}
@@ -3876,7 +3912,7 @@ impl RpcApplication for Application {
                         row.get(0)
                     })
                     .map_err(|_| failure("Database unavailable"))?;
-                let result = create_thread_with_import(
+                let result = create_thread_with_options(
                     &bus,
                     CreateThread {
                         command_id,
@@ -3896,6 +3932,7 @@ impl RpcApplication for Application {
                     &uuid::Uuid::new_v4().to_string(),
                     &now,
                     imported.as_ref(),
+                    payload.get("titleRenamed") == Some(&json!(true)),
                 )
                 .map_err(|_| failure("Failed to dispatch orchestration V2 command"))?;
                 if result.receipt.status == "rejected" {
@@ -4717,6 +4754,7 @@ impl RpcApplication for Application {
                     && Some(event.event.stream_id.as_str()) == thread_id.as_deref()
                 {
                     let mut batch = vec![event];
+                    let mut lagged = false;
                     if crate::event_bus::thread_event_coalescible(&batch[0]) {
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
                         while batch.len() < 512 {
@@ -5951,6 +5989,37 @@ mod tests {
             app.dispatch(principal.clone(), update).await.unwrap()["title"],
             "New"
         );
+        // Folder edits apply to the stored list and come back on the project.
+        let extra = std::env::temp_dir().join(format!("t3-project-extra-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&extra).unwrap();
+        let track = request(
+            "projects.mutate",
+            json!({"type":"project.update","commandId":"track","projectId":"p","trackFolders":[{"path":extra.to_str().unwrap(),"name":"Extra"}]}),
+        );
+        app.authorize(&principal, &track).unwrap();
+        let tracked = app.dispatch(principal.clone(), track).await.unwrap();
+        assert_eq!(
+            tracked["trackedFolders"],
+            json!([{"path":extra.to_str().unwrap(),"name":"Extra"}])
+        );
+        let refused = request(
+            "projects.mutate",
+            json!({"type":"project.update","commandId":"own","projectId":"p","trackedFolders":[{"path":root.to_str().unwrap(),"name":"Own"}]}),
+        );
+        assert!(matches!(
+            app.dispatch(principal.clone(), refused).await,
+            Err(RpcFailure::Fail(v)) if v["_tag"] == "ProjectMutationError"
+        ));
+        // Approving a layout command is running code on the host.
+        let approve = request(
+            "workspace.approveLayoutCommands",
+            json!({"projectId":"p","approvals":[]}),
+        );
+        assert!(matches!(
+            app.authorize(&principal, &approve),
+            Err(RpcFailure::Fail(v)) if v["requiredScope"] == "terminal:operate"
+        ));
+        std::fs::remove_dir_all(extra).unwrap();
         let workspace = root.join("new-workspace");
         let create = request(
             "projects.mutate",
@@ -6304,8 +6373,12 @@ mod tests {
         let probe = request("server.probe", json!({}));
         assert!(app.authorize(&principal, &probe).is_ok());
         assert_eq!(
-            app.dispatch(principal.clone(), probe).await.unwrap(),
-            json!({})
+            app.dispatch(principal.clone(), probe)
+                .await
+                .unwrap()["serverTime"]
+                .as_str()
+                .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
+            true
         );
         assert!(app
             .authorize(&principal, &request("server.probe", Value::Null))

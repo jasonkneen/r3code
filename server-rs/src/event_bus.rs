@@ -790,12 +790,12 @@ impl EventBus {
         use serde_json::{json, Value};
         let db = self.inner.db.lock().map_err(|_| BusError::Poisoned)?;
         let sequence = event_store::latest_application_sequence(&db)?;
-        let mut stmt = db.prepare("SELECT project_id,title,workspace_root,default_model_selection_json,default_thread_env_mode,auto_pull,scripts_json,pinned_at,archived_at,created_at,updated_at,has_custom_title,favicon_path,project_icon_json FROM projection_projects WHERE deleted_at IS NULL ORDER BY created_at,project_id")?;
+        let mut stmt = db.prepare("SELECT project_id,title,workspace_root,default_model_selection_json,default_thread_env_mode,auto_pull,scripts_json,pinned_at,archived_at,created_at,updated_at,has_custom_title,favicon_path,project_icon_json,tracked_folders_json FROM projection_projects WHERE deleted_at IS NULL ORDER BY created_at,project_id")?;
         let projects = stmt.query_map([], |r| {
             let selection: Option<String> = r.get(3)?;
             let scripts: String = r.get(6)?;
             let icon: Option<String> = r.get(13)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"hasCustomTitle":r.get::<_,bool>(11)?,"workspaceRoot":r.get::<_,String>(2)?,"repositoryIdentity":null,"faviconPath":r.get::<_,Option<String>>(12)?,"projectIcon":icon.and_then(|s| serde_json::from_str::<Value>(&s).ok()),"defaultModelSelection":selection.and_then(|s| serde_json::from_str::<Value>(&s).ok()),"defaultThreadEnvMode":r.get::<_,Option<String>>(4)?,"autoPull":r.get::<_,bool>(5)?,"scripts":serde_json::from_str::<Value>(&scripts).unwrap_or(json!([])),"pinnedAt":r.get::<_,Option<String>>(7)?,"archivedAt":r.get::<_,Option<String>>(8)?,"createdAt":r.get::<_,String>(9)?,"updatedAt":r.get::<_,String>(10)?}))
+            Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"hasCustomTitle":r.get::<_,bool>(11)?,"workspaceRoot":r.get::<_,String>(2)?,"repositoryIdentity":null,"faviconPath":r.get::<_,Option<String>>(12)?,"projectIcon":icon.and_then(|s| serde_json::from_str::<Value>(&s).ok()),"defaultModelSelection":selection.and_then(|s| serde_json::from_str::<Value>(&s).ok()),"defaultThreadEnvMode":r.get::<_,Option<String>>(4)?,"autoPull":r.get::<_,bool>(5)?,"scripts":serde_json::from_str::<Value>(&scripts).unwrap_or(json!([])),"pinnedAt":r.get::<_,Option<String>>(7)?,"archivedAt":r.get::<_,Option<String>>(8)?,"createdAt":r.get::<_,String>(9)?,"updatedAt":r.get::<_,String>(10)?,"trackedFolders":crate::workspace_folders::folders_json(&crate::workspace_folders::parse_stored(&r.get::<_,String>(14)?))}))
         })?.collect::<Result<Vec<_>,_>>()?;
         let sql = if archived {
             "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NOT NULL ORDER BY updated_at,thread_id"
