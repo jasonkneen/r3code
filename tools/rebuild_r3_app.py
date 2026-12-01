@@ -105,6 +105,8 @@ def prepare_app(output: Path, theme_request: Path, host: Path | None, *, build_h
             python_runtime = stage_python_runtime.stage_runtime(python_archive.resolve(strict=True), temporary / "python-stage", python_metadata)
         meta = build_theme.stage_theme_build(ROOT / "t3ui/App.tsx", stage, request, build_theme.Sources())
         identity = build_identity.build_identity(host=host, host_source=host_source)
+        # A release build (tools/release_r3.py) captures its source; the app shows it as Latest rather than Dev.
+        identity["channel"] = "latest" if capture_source else "dev"
         if host_source_digest is not None:
             identity.update({"hostSourceTreeSha256": host_source_digest, "hostBuiltFromSource": build_host})
         if python_metadata:
