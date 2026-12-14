@@ -212,6 +212,24 @@ Launcher, panel labels, lineage and reconciliation from the web right panel and 
 - `t3ui/components/rightPanel/subagentsLogic.test.ts`
 - `t3ui/components/rightPanel/subagentsLogic.ts`
 
+### Speech and dictation
+
+Speech contracts and protocol examples from `packages/contracts/src/speech.ts`, shared PCM encoding, client voice input and `apps/server/src/speech/`.
+
+- `server-rs/src/speech_worker.mjs`
+- `server-rs/src/voice_http.rs`
+- `server-rs/src/voice_stream_tests.rs`
+- `server-rs/src/voice_transcribe.rs`
+- `server-rs/tests/fixtures/mock_speech.mjs`
+- `server-rs/tests/speech_worker.test.mjs`
+- `t3ui/components/Composer.tsx`
+- `t3ui/components/composer/dictation.ts`
+- `t3ui/components/composer/dictationRecorder.test.ts`
+- `t3ui/components/composer/liveSpeech.test.ts`
+- `t3ui/components/composer/liveSpeech.ts`
+- `t3ui/components/composer/sharedDictation.ts`
+- `t3ui/pages/settings/voice/voiceApi.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
