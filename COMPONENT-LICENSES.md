@@ -197,6 +197,21 @@ File viewer interactions, excerpt formatting, context records and draft restorat
 - `t3ui/components/files/LargeTextView.tsx`
 - `t3ui/components/files/fileComments.ts`
 
+### Subagents
+
+Launcher, panel labels, lineage and reconciliation from the web right panel and `packages/client-runtime/src/state/threadSubagents.ts`.
+
+- `t3ui/components/rightPanel/RightPanel.tsx`
+- `t3ui/components/rightPanel/SubagentsFixture.tsx`
+- `t3ui/components/rightPanel/SubagentsPanel.test.tsx`
+- `t3ui/components/rightPanel/SubagentsPanel.tsx`
+- `t3ui/components/rightPanel/launcherLogic.test.ts`
+- `t3ui/components/rightPanel/launcherLogic.ts`
+- `t3ui/components/rightPanel/panelLogic.test.ts`
+- `t3ui/components/rightPanel/panelLogic.ts`
+- `t3ui/components/rightPanel/subagentsLogic.test.ts`
+- `t3ui/components/rightPanel/subagentsLogic.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
