@@ -184,9 +184,7 @@ impl Application {
             })
             .flatten()
         {
-            let build_head = crate::migration_history::MANIFEST
-                .last()
-                .map_or(0, |(id, _)| *id);
+            let build_head = crate::migration_history::LATEST_MIGRATION_ID;
             descriptor["databaseMigration"] = json!(head.max(build_head));
         }
         let _ = auth.environment_descriptor.set(descriptor.clone());
@@ -6536,12 +6534,14 @@ mod tests {
     #[test]
     fn descriptor_reports_database_migration_head() {
         let (app, _) = setup();
+        let future = crate::migration_history::LATEST_MIGRATION_ID + 1;
         {
             let db = app.auth.db.lock().unwrap();
-            db.execute_batch("CREATE TABLE effect_sql_migrations(migration_id INTEGER); INSERT INTO effect_sql_migrations VALUES (120);").unwrap();
+            db.execute_batch("CREATE TABLE effect_sql_migrations(migration_id INTEGER);").unwrap();
+            db.execute("INSERT INTO effect_sql_migrations VALUES (?1)", [future]).unwrap();
         }
         let next = Application::new(app.auth.clone(), "env".into(), "host".into());
-        assert_eq!(next.descriptor()["databaseMigration"], 120);
+        assert_eq!(next.descriptor()["databaseMigration"], future);
     }
     #[tokio::test]
     async fn project_create_is_not_a_v2_orchestration_command() {

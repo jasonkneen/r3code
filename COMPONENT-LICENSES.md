@@ -80,6 +80,28 @@ Model families, CLI compatibility, client identification and provider fixtures f
 - `server-rs/src/provider/discovery.rs`
 - `server-rs/tools/mock-pi`
 
+### Database, projections and search
+
+Schema, indexes and data repairs from `apps/server/src/persistence/Migrations/` through 135; search visibility, decoded labels and tool image handling from `apps/server/src/orchestration-v2/` and `packages/shared/src/`. The RPC application also carries the thread, terminal and upload contracts.
+
+- `server-rs/src/application.rs`
+- `server-rs/src/database_maintenance.rs`
+- `server-rs/src/mcp_thread_search.rs`
+- `server-rs/src/message_commands.rs`
+- `server-rs/src/message_search_text.rs`
+- `server-rs/src/migration_069_073.rs`
+- `server-rs/src/migration_074_078.rs`
+- `server-rs/src/migration_079_083.rs`
+- `server-rs/src/migration_120_135.rs`
+- `server-rs/src/migration_120_135/tests.rs`
+- `server-rs/src/migration_history.rs`
+- `server-rs/src/migrations.rs`
+- `server-rs/src/orchestration_search.rs`
+- `server-rs/src/provider/ingest.rs`
+- `server-rs/src/queue_ops.rs`
+- `server-rs/src/runtime_bootstrap.rs`
+- `server-rs/src/tool_output_image_bytes.rs`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
