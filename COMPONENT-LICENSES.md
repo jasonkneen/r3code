@@ -270,6 +270,13 @@ Startup recovery offers and corresponding UI behavior from the T3 desktop applic
 - `t3ui/desktop/startupRecovery.test.ts`
 - `t3ui/desktop/startupRecovery.ts`
 
+### Theme utilities
+
+NSH utility names and test expectations based on the T3 theme contract and UI components listed above.
+
+- `t3ui/theme-class-usage.json`
+- `t3ui/theme-classes.test.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
