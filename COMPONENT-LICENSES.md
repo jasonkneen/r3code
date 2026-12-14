@@ -247,6 +247,21 @@ Issue and reaction contracts and labels from `packages/contracts/src/` and web i
 - `t3ui/pages/settings/IssueTrackerSettings.tsx`
 - `t3ui/pages/settings/environments/AccessPanel.tsx`
 
+### Thread and review UI
+
+Web chat, pull request timeline, side thread controls, issue links and corresponding display copy.
+
+- `t3ui/components/banners/BannerLane.test.tsx`
+- `t3ui/components/banners/BannerLane.tsx`
+- `t3ui/components/banners/BannerLaneFixture.tsx`
+- `t3ui/components/pullRequest/PullRequestSummaryTab.tsx`
+- `t3ui/components/pullRequest/PullRequestTimelineTab.tsx`
+- `t3ui/components/pullRequest/pullRequestTimeline.logic.ts`
+- `t3ui/components/pullRequest/pullRequestTimeline.test.ts`
+- `t3ui/components/sideChat/SideChat.test.tsx`
+- `t3ui/components/sideChat/SideChatPane.tsx`
+- `t3ui/components/thread/markdown/ChatMarkdown.tsx`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
