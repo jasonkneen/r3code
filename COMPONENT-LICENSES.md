@@ -68,6 +68,18 @@ assets. Headers in each file name the upstream path they came from.
 - `t3ui/desktop/snapShotSounds.ts` — base64 of upstream
   `apps/web/src/assets/snap-shot-whoosh.mp3` and `snap-shot-click.mp3`.
 
+### Provider discovery and compatibility
+
+Model families, CLI compatibility, client identification and provider fixtures from `packages/contracts/src/model.ts` and `apps/server/src/provider/`.
+
+- `server-rs/src/agent_session_import.rs`
+- `server-rs/src/legacy_shells.rs`
+- `server-rs/src/provider/acp_executor.rs`
+- `server-rs/src/provider/claude_capabilities.rs`
+- `server-rs/src/provider/cli_discovery.rs`
+- `server-rs/src/provider/discovery.rs`
+- `server-rs/tools/mock-pi`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
