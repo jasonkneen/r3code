@@ -87,7 +87,7 @@ def prepare_app(output: Path, theme_request: Path, host: Path | None, *, build_h
     if build_rust_server:
         if not (RUST_SERVER_WORKSPACE / "Cargo.toml").is_file():
             raise FileNotFoundError(f"Rust server workspace not found at {RUST_SERVER_WORKSPACE}")
-        subprocess.run(["cargo", "build", "--release", "--bin", "t3code"], cwd=RUST_SERVER_WORKSPACE, check=True)
+        subprocess.run(["cargo", "build", "--release", "--locked", "--bin", "t3code"], cwd=RUST_SERVER_WORKSPACE, check=True)
         rust_server = RELEASE_RUST_SERVER
     if rust_server is not None:
         rust_server = rust_server.resolve(strict=True)
@@ -107,6 +107,10 @@ def prepare_app(output: Path, theme_request: Path, host: Path | None, *, build_h
         identity = build_identity.build_identity(host=host, host_source=host_source)
         # A release build (tools/release_r3.py) captures its source; the app shows it as Latest rather than Dev.
         identity["channel"] = "latest" if capture_source else "dev"
+        if build_rust_server:
+            identity["rustServerVersion"] = subprocess.check_output(
+                [str(rust_server), "--version"], text=True, timeout=10).strip()
+            identity["rustServerBuildSha256"] = build_identity.sha256_file(rust_server)
         if host_source_digest is not None:
             identity.update({"hostSourceTreeSha256": host_source_digest, "hostBuiltFromSource": build_host})
         if python_metadata:
