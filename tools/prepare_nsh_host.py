@@ -14,9 +14,13 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 ORIGIN = "https://github.com/longbridge/nsh.git"
 NSH_COMMIT = "e626a8dd8f8d8b277b9507cfd5ac74d0e67020f3"
-# Patched host tree includes the upstream memo, dialog, and QuickJS interrupt fixes.
-PATCHED_TREE = "6b6294a8ad07ec923cd8263f5696e51847752428"
-OVERLAY = ROOT / "third_party/nsh-host-patches/production-nsh-v0.4.0.patch"
+PATCHED_TREE = "be939fe7c53a26b4f2fe1d290954c6e45a4dade4"
+# The production patch already incorporates the earlier individual patches.
+PATCH_DIR = ROOT / "third_party/nsh-host-patches"
+OVERLAYS = (
+    PATCH_DIR / "production-nsh-v0.4.0.patch",
+    PATCH_DIR / "0026-fs-read-file-range.patch",
+)
 GPUI_VERSION = "0.1.9"
 GPUI_ARCHIVES = {
     "gpui-fast-apple": "f0f7e8b94df58e003dbad2a5b21cf6000a928b7a49020b0b68573e514a5a9888",
@@ -87,7 +91,8 @@ def prepare_host(output: Path, upstream: str = ORIGIN, crate_dir: Path | None = 
         for name, digest in GPUI_ARCHIVES.items():
             unpack_crate(checkout, name, digest, crate_dir)
         git("add", "--", "vendor")
-        git("apply", "--index", "--whitespace=nowarn", str(OVERLAY))
+        for overlay in OVERLAYS:
+            git("apply", "--index", "--whitespace=nowarn", str(overlay))
         tree = subprocess.check_output(["git", "-C", str(checkout), "write-tree"], text=True).strip()
         if tree != PATCHED_TREE:
             raise ValueError(f"Patched NSH tree {tree} does not match the recorded host source")
