@@ -230,6 +230,23 @@ Speech contracts and protocol examples from `packages/contracts/src/speech.ts`, 
 - `t3ui/components/composer/sharedDictation.ts`
 - `t3ui/pages/settings/voice/voiceApi.ts`
 
+### Issues and environment controls
+
+Issue and reaction contracts and labels from `packages/contracts/src/` and web issue and settings controls.
+
+- `t3ui/components/SettingsLayout.tsx`
+- `t3ui/components/issue/IssueCommentComposer.tsx`
+- `t3ui/components/issue/IssueControls.test.tsx`
+- `t3ui/components/issue/IssueDetailPanel.tsx`
+- `t3ui/components/issue/IssueListFilterPickers.tsx`
+- `t3ui/components/issue/IssueSavedViewsMenu.tsx`
+- `t3ui/components/issue/IssueThreadLinks.tsx`
+- `t3ui/components/issue/issueLogic.test.ts`
+- `t3ui/components/issue/issueLogic.ts`
+- `t3ui/pages/Issues.tsx`
+- `t3ui/pages/settings/IssueTrackerSettings.tsx`
+- `t3ui/pages/settings/environments/AccessPanel.tsx`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
