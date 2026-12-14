@@ -179,6 +179,24 @@ Wire formats and behavior from `packages/contracts/src/terminal.ts`, server term
 - `t3ui/components/terminal/terminalTyping.test.tsx`
 - `t3ui/components/terminal/terminalTyping.ts`
 
+### File selections and composer contexts
+
+File viewer interactions, excerpt formatting, context records and draft restoration from `apps/web/src/components/files/`, `packages/contracts/src/composerContext.ts` and shared review formatting.
+
+- `server-rs/src/composer_context.rs`
+- `t3ui/components/composer/contextChips.test.ts`
+- `t3ui/components/composer/contextChips.ts`
+- `t3ui/components/composer/contextChipsSend.test.ts`
+- `t3ui/components/files/FileEditor.tsx`
+- `t3ui/components/files/FilePreview.tsx`
+- `t3ui/components/files/FileQuoteFixture.tsx`
+- `t3ui/components/files/FileSelection.test.tsx`
+- `t3ui/components/files/FileSelection.tsx`
+- `t3ui/components/files/FileViewers.tsx`
+- `t3ui/components/files/FilesPanel.tsx`
+- `t3ui/components/files/LargeTextView.tsx`
+- `t3ui/components/files/fileComments.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
