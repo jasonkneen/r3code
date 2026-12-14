@@ -152,6 +152,33 @@ Route-specific upload limits, streaming, claims and compatible size fields from 
 - `t3ui/components/thread/mediaLayout.ts`
 - `t3ui/largeAttachments.test.ts`
 
+### Terminal
+
+Wire formats and behavior from `packages/contracts/src/terminal.ts`, server terminal manager and output protocol, and the web terminal drawer, find bar and Ghostty adapter.
+
+- `server-rs/src/output_window.rs`
+- `server-rs/src/terminal.rs`
+- `server-rs/src/terminal/history.rs`
+- `server-rs/src/terminal/input.rs`
+- `server-rs/src/terminal/parity_tests.rs`
+- `server-rs/src/terminal/replay.rs`
+- `server-rs/src/terminal/stream.rs`
+- `t3ui/components/terminal/TerminalDocumentFixture.tsx`
+- `t3ui/components/terminal/TerminalDrawer.tsx`
+- `t3ui/components/terminal/TerminalPanel.tsx`
+- `t3ui/components/terminal/TerminalTypingFixture.tsx`
+- `t3ui/components/terminal/terminalDocument.ts`
+- `t3ui/components/terminal/terminalFind.test.ts`
+- `t3ui/components/terminal/terminalFind.ts`
+- `t3ui/components/terminal/terminalFindPage.test.mjs`
+- `t3ui/components/terminal/terminalFindPage.ts`
+- `t3ui/components/terminal/terminalMessages.test.ts`
+- `t3ui/components/terminal/terminalMessages.ts`
+- `t3ui/components/terminal/terminalReplay.test.ts`
+- `t3ui/components/terminal/terminalReplay.ts`
+- `t3ui/components/terminal/terminalTyping.test.tsx`
+- `t3ui/components/terminal/terminalTyping.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
