@@ -102,6 +102,36 @@ Schema, indexes and data repairs from `apps/server/src/persistence/Migrations/` 
 - `server-rs/src/runtime_bootstrap.rs`
 - `server-rs/src/tool_output_image_bytes.rs`
 
+### Thread groups and settings
+
+Thread and group contracts, fork rules, sidebar ordering, Labs labels and settings from `packages/contracts/src/`, `packages/client-runtime/src/` and the server and web applications. The shared store also carries attachment and chat contracts.
+
+- `server-rs/src/application/tests/thread_groups.rs`
+- `server-rs/src/event_bus.rs`
+- `server-rs/src/fork_commands.rs`
+- `server-rs/src/settings_defaults.json`
+- `server-rs/src/thread_commands.rs`
+- `server-rs/src/thread_commands/groups.rs`
+- `server-rs/src/thread_controls.rs`
+- `t3ui/components/Sidebar.tsx`
+- `t3ui/components/SidebarDraftRow.tsx`
+- `t3ui/components/SidebarThreadRow.tsx`
+- `t3ui/components/sidebar/ThreadGroupDialog.tsx`
+- `t3ui/components/sidebar/ThreadGroupsFixture.tsx`
+- `t3ui/components/sidebar/ThreadGroupsUI.test.tsx`
+- `t3ui/components/sidebar/sidebarModel.ts`
+- `t3ui/components/sidebar/threadActions.ts`
+- `t3ui/components/sidebar/threadGroups.test.ts`
+- `t3ui/components/sidebar/threadGroups.ts`
+- `t3ui/pages/settings/Panel.tsx`
+- `t3ui/pages/settings/SettingsControls.test.tsx`
+- `t3ui/pages/settings/SettingsControlsFixture.tsx`
+- `t3ui/pages/settings/ThreadGroupsSettings.test.ts`
+- `t3ui/pages/settings/settingsSearch.ts`
+- `t3ui/pages/settings/settingsSearchAvailability.ts`
+- `t3ui/pages/settings/settingsSync.ts`
+- `t3ui/store.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.

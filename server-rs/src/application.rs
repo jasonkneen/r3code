@@ -6,7 +6,7 @@ use crate::{
     event_bus::EventBus,
     http_server::{BoxFuture, RpcApplication, RpcFailure},
     rpc::Request,
-    thread_commands::{create_thread_with_options, CreateThread},
+    thread_commands::{create_thread_with_group, groups::ThreadGroup, CreateThread},
     transport::HttpRejection,
 };
 use axum::{
@@ -103,6 +103,7 @@ impl Application {
             "threadPinning",
             "threadPinReorder",
             "threadActiveReorder",
+            "threadGroups",
             "threadAutoSettleOptOut",
             "commandOutputStreaming",
             "threadVisitedTracking",
@@ -347,6 +348,7 @@ impl Application {
         if let Some(bus) = &self.event_bus {
             self.storage_cleanup
                 .set_worktree_context(bus.clone(), self.terminals.clone());
+            bus.set_setup_context(self.terminals.clone(), self.settings.clone());
         }
         self.device_status = Arc::new(crate::device_status::DeviceStatus::new(
             paths.base_dir.clone(),
@@ -467,6 +469,9 @@ impl Application {
     #[cfg(test)]
     pub(crate) fn with_settings_for_test(mut self, settings: Arc<crate::settings::Settings>) -> Self {
         self.settings = settings;
+        if let Some(bus) = &self.event_bus {
+            bus.set_setup_context(self.terminals.clone(), self.settings.clone());
+        }
         self
     }
     #[cfg(test)]
@@ -1543,6 +1548,10 @@ impl RpcApplication for Application {
                 let input=&request.payload;
                 let required=|key:&str| input[key].as_str().map(str::trim).filter(|s|!s.is_empty()).ok_or_else(||failure("Invalid RPC payload"));
                 let command_id=required("commandId")?;let project_id=required("projectId")?;let title=required("title")?;
+                // Validate before preparing a worktree, even when reusing a thread.
+                let group = input.get("group")
+                    .map(|v| ThreadGroup::decode(v).ok_or_else(|| failure("Invalid RPC payload")))
+                    .transpose()?;
                 if let Some(message)=clones.blocked(project_id){return Err(RpcFailure::Fail(json!({"_tag":"OrchestrationDispatchCommandError","message":message})));}
                 let key=input["threadId"].as_str().filter(|s|!s.trim().is_empty()).map(|s|format!("thread:{s}")).unwrap_or_else(||format!("command:{command_id}"));
                 let gate={let mut gates=launch_app.launch_gates.lock().map_err(|_|failure("Launch unavailable"))?;gates.retain(|_,v|v.strong_count()>0);if let Some(gate)=gates.get(&key).and_then(std::sync::Weak::upgrade){gate}else{let gate=Arc::new(tokio::sync::Mutex::new(()));gates.insert(key,Arc::downgrade(&gate));gate}};
@@ -1582,6 +1591,11 @@ impl RpcApplication for Application {
                 }
                 let mut create=request.clone();create.tag="orchestration.dispatchCommand".into();
                 create.payload=if reuse {json!({"type":"thread.metadata.update","commandId":command_id,"threadId":thread_id,"expectedEmpty":true,"branch":branch,"worktreePath":worktree})} else {json!({"type":"thread.create","commandId":command_id,"threadId":thread_id,"projectId":project_id,"title":title,"createdBy":"user","creationSource":input.get("creationSource").cloned().unwrap_or(json!("web")),"modelSelection":input["modelSelection"],"runtimeMode":input["runtimeMode"],"interactionMode":input["interactionMode"],"branch":branch,"worktreePath":worktree})};
+                if !reuse {
+                    if let Some(group) = group {
+                        create.payload["group"] = json!(group);
+                    }
+                }
                 if let Err(error)=launch_app.dispatch(principal.clone(),create).await {
                     if let Some(p)=preparation.as_ref(){crate::thread_launch::cleanup(bus,p);}
                     if let Some(folder)=scratch_folder.as_ref(){let _=std::fs::remove_dir(folder);}
@@ -3372,6 +3386,7 @@ impl RpcApplication for Application {
                         | "thread.pin.reorder"
                         | "thread.active.reorder"
                         | "thread.tag.set"
+                        | "thread.group.set"
                         | "thread.auto-settle.set"
                         | "thread.issue.link"
                         | "thread.issue.unlink"
@@ -3679,7 +3694,7 @@ impl RpcApplication for Application {
                         )
                         .map_err(crate::message_commands::DispatchError::from)
                     }
-                } else if matches!(command_type, "thread.snooze" | "thread.unsnooze" | "thread.pin" | "thread.unpin" | "thread.pin.reorder" | "thread.active.reorder" | "thread.tag.set" | "thread.auto-settle.set") {
+                } else if matches!(command_type, "thread.snooze" | "thread.unsnooze" | "thread.pin" | "thread.unpin" | "thread.pin.reorder" | "thread.active.reorder" | "thread.tag.set" | "thread.group.set" | "thread.auto-settle.set") {
                     let trimmed = |key: &str| payload.get(key).and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty());
                     let command = match command_type {
                         "thread.snooze" => crate::thread_controls::Control::Snooze { until: trimmed("snoozedUntil").ok_or_else(invalid)? },
@@ -3688,6 +3703,16 @@ impl RpcApplication for Application {
                         "thread.unpin" => crate::thread_controls::Control::Unpin,
                         "thread.pin.reorder" => crate::thread_controls::Control::PinReorder {order_key:trimmed("orderKey").ok_or_else(invalid)?},
                         "thread.active.reorder" => crate::thread_controls::Control::ActiveReorder {order_key:trimmed("orderKey").ok_or_else(invalid)?},
+                        "thread.group.set" => {
+                            let nullable = |value: &Value| {
+                                if value.is_null() { Ok(None) }
+                                else { ThreadGroup::decode(value).map(Some).ok_or_else(invalid) }
+                            };
+                            crate::thread_controls::Control::Group {
+                                group: nullable(payload.get("group").ok_or_else(invalid)?)?,
+                                expected_group: payload.get("expectedGroup").map(nullable).transpose()?,
+                            }
+                        }
                         "thread.auto-settle.set" => crate::thread_controls::Control::AutoSettle {enabled:payload.get("enabled").and_then(Value::as_bool).ok_or_else(invalid)?},
                         _ => { let tag=trimmed("tag").filter(|s|s.encode_utf16().count()<=64 && !s.chars().any(char::is_control)).ok_or_else(invalid)?; let tagged=payload.get("tagged").and_then(Value::as_bool).ok_or_else(invalid)?; crate::thread_controls::Control::Tag{tag,tagged} }
                     };
@@ -3819,6 +3844,9 @@ impl RpcApplication for Application {
                 };
                 let branch = nullable("branch")?;
                 let worktree_path = nullable("worktreePath")?;
+                let group = payload.get("group")
+                    .map(|v| ThreadGroup::decode(v).ok_or_else(invalid))
+                    .transpose()?;
                 let mut imported = payload.get("importedNativeThread").cloned();
                 if let Some(imported) = imported.as_mut() {
                     let reference = &imported["ref"];
@@ -3910,7 +3938,7 @@ impl RpcApplication for Application {
                         row.get(0)
                     })
                     .map_err(|_| failure("Database unavailable"))?;
-                let result = create_thread_with_options(
+                let result = create_thread_with_group(
                     &bus,
                     CreateThread {
                         command_id,
@@ -3931,6 +3959,7 @@ impl RpcApplication for Application {
                     &now,
                     imported.as_ref(),
                     payload.get("titleRenamed") == Some(&json!(true)),
+                    group,
                 )
                 .map_err(|_| failure("Failed to dispatch orchestration V2 command"))?;
                 if result.receipt.status == "rejected" {
@@ -5464,6 +5493,8 @@ async fn resolve_relay_client_status(secrets_dir: &std::path::Path) -> Value {
 
 #[cfg(test)]
 mod tests {
+    mod thread_groups;
+
     #[cfg(unix)]
     #[tokio::test]
     async fn auth_retirement_stops_only_bound_sessions() {

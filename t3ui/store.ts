@@ -12,7 +12,7 @@ import { preservedOpenCodeOptions } from "./components/composer/composerProvider
 import { toggleWithLayout } from "./components/motion/Motion";
 import { panelMotionActive } from "./components/motion/motionTokens";
 import { forgetSessionBearer, loadSessionBearer, saveSessionBearer } from "./backend/sessionCredential";
-import { observeServerConfigEvent, serverSettings } from "./pages/settings/settingsState";
+import { observeServerConfigEvent, serverEnvironment, serverSettings } from "./pages/settings/settingsState";
 import { clientDefaults, defaultOfSetting, scopeOfSetting, settingOverrides, validSavedValues } from "./pages/settings/settingsDefaults";
 import { emptyProviderState, foldProviderThreadItem, observeThreadItem, providerState, providerTurnEnded, readActiveRun, resetThreadProviderState, restoreThreadProviderState, type ProviderState } from "./components/composer/threadProviderState";
 import { activityFromTurnItem, type ActivityFields } from "./components/thread/timeline/ingestActivity";
@@ -28,7 +28,7 @@ import { showToast } from "./components/toast/toastState";
 import { redirectPendingApprovals } from "./components/approvals/approvalLogic";
 import { BackendClient, record, RequestFailure } from "./backend/client";
 import { createThreadWireDecoder, forgetDeferredWork } from "./backend/threadWire";
-import { environmentConfigs, managedEnvironment, parseScopedKey, probeEnvironments, scopeResult, remoteShellThread, routePayload, requestEnvironment, subscribeEnvironment, withRemoteShells } from "./environments/connectionManager";
+import { environmentConfigs, environmentConnections, managedEnvironment, parseScopedKey, probeEnvironments, scopeResult, remoteShellThread, routePayload, requestEnvironment, subscribeEnvironment, withRemoteShells } from "./environments/connectionManager";
 import { mergeArchiveSnapshot, recordArchiveChange, type ArchiveChanges } from "./environments/archiveSnapshot";
 import { clearFamilyRemovals, recordFamilyShellEvent } from "./environments/familyRemovals";
 import { fetchShellSnapshotWith, isSerialConfigMethod, ReconnectLadder, runInConfigLane, runShellStream } from "./environments/environmentSession";
@@ -74,11 +74,36 @@ import { availableSettingsSearchItems } from "./pages/settings/settingsSearchAva
 
 export type ThreadStatus = "running" | "awaiting" | "idle" | "stopped";
 
+export interface ThreadGroup { id: string; name: string }
+
+/** OrchestrationV2 ThreadGroup. Unlike a thread or project id, a group id is shared across machines. */
+export function readThreadGroup(value: unknown): ThreadGroup | null {
+  const group = record(value);
+  if (typeof group?.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(group.id) || typeof group.name !== "string") return null;
+  const name = group.name.trim();
+  return name && name.length <= 80 && !/[\x00-\x1f\x7f-\x9f]/.test(name) ? { id: group.id, name } : null;
+}
+
+/** A saved environment has its own descriptor and settings. Never fall back to the primary for it. */
+export function supportsThreadGroups(environmentId?: string | null): boolean {
+  const environment = environmentId ? record(environmentConfigs()[environmentId]?.environment) : serverEnvironment();
+  return record(environment?.capabilities)?.threadGroups === true;
+}
+
+export function threadGroupsEnabled(environmentId?: string | null): boolean {
+  const connected = environmentId ? environmentConnections()[environmentId]?.phase === "connected" : backendStatus() === "connected";
+  if (!connected || !supportsThreadGroups(environmentId)) return false;
+  const settings = environmentId ? record(environmentConfigs()[environmentId]?.settings) : serverSettings();
+  return settings?.threadGroupsEnabled === true;
+}
+
 export interface Thread {
   id: string;
   projectId: string;
   /** Set for a thread of a saved (remote) environment; its id and projectId are then scoped "<environmentId>:<id>". */
   environmentId?: string;
+  /** Keep the shell value even while the beta is off; visibility follows the current environment config. */
+  group?: ThreadGroup | null;
   title: string;
   status: ThreadStatus;
   pinned: boolean;
@@ -246,11 +271,18 @@ export const threadScopeOverride = () => scopeOverride;
 /** Every project, in sidebar order. */
 export const allProjects = () => projects();
 
+/** Draft ids are still local: the project scopes the launch, including after a change of project. */
+export function draftThreadGroup(thread: Thread): ThreadGroup | null {
+  return thread.group && threadGroupsEnabled(parseScopedKey(thread.projectId)?.environmentId) ? thread.group : null;
+}
+
 /** A draft has user content once its composer text, attachments, attached contexts or its transcript is non-empty (composerDraftHasUserContent). */
 function draftHasUserContent(id: string) {
   const text = (draftsByThread()[id] ?? "").trim();
   return text.length > 0 || (attachmentDrafts()[id]?.length ?? 0) > 0 || (transcripts()[id]?.length ?? 0) > 0 || (pendingEchoes()[id]?.length ?? 0) > 0 || attachedExtraContexts(id).length > 0 || attachedPullRequests(id).length > 0;
 }
+
+export const isDraftThread = (id: string) => unpromoted().some((thread) => thread.id === id);
 
 /** Drafts that belong in the sidebar's separate block. Empty ones stay hidden. */
 export const sidebarDrafts = () => unpromoted().filter((thread) => draftHasUserContent(thread.id));
@@ -1384,7 +1416,7 @@ export function activeProjectId(): string | null {
  * `prompt` seeds the composer unless the draft already has text; `workspace` (the branch / worktreePath / envMode /
  * startFromOrigin options) is set as given instead of the project default.
  */
-export function createThread(projectId: string | null, options?: { prompt?: string; workspace?: WorkspaceStrategy }) {
+export function createThread(projectId: string | null, options?: { prompt?: string; workspace?: WorkspaceStrategy; group?: ThreadGroup }) {
   const carryInteraction = openThreadId() ? activeThreadOptions().interaction : null;
   const projectDefaults = newThreadProjectDefaults(projectId);
   // useHandleNewThread: the default model's provider out of usage starts the draft on the fallback model.
@@ -1398,8 +1430,13 @@ export function createThread(projectId: string | null, options?: { prompt?: stri
     if (options?.prompt === undefined || (draftsByThread()[threadId] ?? "").trim().length > 0) return;
     draftsByThread.update((all) => ({ ...all, [threadId]: options.prompt! }));
   };
-  const reusable = unpromoted().find((thread) => thread.projectId === (projectId ?? "") && !draftHasUserContent(thread.id));
+  // An empty grouped draft is not interchangeable with an ordinary one or one for a different group.
+  const group = options?.group;
+  const reusable = unpromoted().find((thread) => thread.projectId === (projectId ?? "") && thread.group?.id === group?.id && !draftHasUserContent(thread.id));
   if (reusable) {
+    if (group && group.name !== reusable.group?.name) {
+      unpromoted.update((items) => items.map((item) => item === reusable ? { ...item, group } : item));
+    }
     const alreadyOpen = openThreadId() === reusable.id;
     optionsByThread.update((all) => {
       const current = all[reusable.id] ?? defaultThreadOptions();
@@ -1424,6 +1461,7 @@ export function createThread(projectId: string | null, options?: { prompt?: stri
   const thread: Thread = {
     id,
     projectId: projectId ?? "",
+    ...(group ? { group } : {}),
     title: "New thread",
     status: "idle",
     pinned: false,
@@ -1886,7 +1924,8 @@ function readDraftState(value: unknown): LocalDraftState | null {
     if (!thread || typeof thread.id !== "string" || typeof thread.projectId !== "string" || typeof thread.title !== "string" ||
       typeof thread.updatedAt !== "number" || typeof thread.pinned !== "boolean" ||
       (thread.status !== "idle" && thread.status !== "running" && thread.status !== "awaiting" && thread.status !== "stopped")) return [];
-    return [{ id: thread.id, projectId: thread.projectId, title: thread.title, updatedAt: thread.updatedAt, pinned: thread.pinned, status: thread.status }];
+    const group = readThreadGroup(thread.group);
+    return [{ id: thread.id, projectId: thread.projectId, title: thread.title, updatedAt: thread.updatedAt, pinned: thread.pinned, status: thread.status, ...(group ? { group } : {}) }];
   });
   if (threads.length !== data.threads.length) return null;
   const options: Record<string, ThreadOptions> = {};
@@ -3124,6 +3163,7 @@ export function threadFromShell(value: Record<string, unknown>): Thread | null {
     rawStatus === "cancelled" || rawStatus === "interrupted" || rawStatus === "failed" ? "stopped" : "idle";
   const latestUserMessageAt = typeof value.latestUserMessageAt === "string" ? Date.parse(value.latestUserMessageAt) : NaN;
   return { id: value.id, projectId: value.projectId, title: value.title, status, pinned: value.pinnedAt != null,
+    ...(value.group !== undefined ? { group: readThreadGroup(value.group) } : {}),
     updatedAt: timestamp(value.updatedAt), createdAt: timestamp(value.createdAt), ...(Number.isFinite(latestUserMessageAt) ? { latestUserMessageAt } : {}),
     path: typeof value.worktreePath === "string" ? value.worktreePath : undefined,
     ...(typeof value.branch === "string" && value.branch ? { branch: value.branch } : {}),
@@ -4620,7 +4660,9 @@ export async function launchModelThread(input: {
   if (!thread?.projectId) throw new Error("This draft no longer points to an available project.");
   const options = optionsByThread()[input.draftId] ?? serverOptionsByThread()[input.draftId] ?? defaultThreadOptions();
   const attachments = uploadedDraftAttachments(input.draftId);
+  const group = draftThreadGroup(thread);
   await requestBackend("orchestration.launchThread", {
+    ...(group ? { group } : {}),
     commandId: commandId(), creationSource: "web", threadId: input.threadId, projectId: thread.projectId,
     title: deriveThreadTitleSeed({ text: input.text, attachments: attachments.map((item) => ({ kind: item.type, name: item.name })), fallbackLabels: sendTitleFallbackLabels(sendExtrasFor(input.draftId).context?.records ?? []) }), generateTitle: Boolean(input.text), modelSelection: input.modelSelection,
     runtimeMode: options.runtime, interactionMode: options.interaction,
@@ -4777,7 +4819,9 @@ async function sendThreadMessage(id: string, text: string, originalDraft: string
   scheduleDraftSave();
   try {
     if (unpromoted().some((item) => item.id === id)) {
+      const group = draftThreadGroup(thread);
       await requestBackend("orchestration.launchThread", {
+        ...(group ? { group } : {}),
         commandId: commandId(), creationSource: "web", threadId: id, projectId: thread.projectId,
         title: deriveThreadTitleSeed({ text, attachments: selectedAttachments, fallbackLabels: sendTitleFallbackLabels(extras.context?.records ?? []) }), generateTitle: Boolean(text), modelSelection,
         runtimeMode: options.runtime, interactionMode: options.interaction,
