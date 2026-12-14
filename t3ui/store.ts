@@ -38,7 +38,7 @@ import { trackRpcPromise } from "./components/coordinators/rpcLatency";
 import { recordPromptSent } from "./components/coordinators/githubStarPrompt";
 import { exchangePairingToken, issueSocketUrl, waitForAuthenticatedSession } from "./backend/auth";
 import { consumeLocalBootstrap } from "./backend/bootstrap";
-import { CLIENT_APP_VERSION } from "./components/coordinators/connection.logic";
+import { buildIdentity } from "./buildIdentity";
 import { clearStartupRecovery, lastStartedVersion, presentStartupRecovery, recordStartedVersion, resolveStartupRecoveryOffer, startupRecoveryOffer } from "./desktop/startupRecovery";
 import { savedEnvironments, savedEnvironmentsLoaded, upsertBootstrapSavedEnvironment } from "./pages/settings/environments/savedEnvironments";
 import { importableProviderInstances, providerToggleMutation } from "./backend/providers";
@@ -2386,7 +2386,7 @@ export async function initializeBackend() {
         // app/DesktopStartupRecovery.ts records the build only once it is known to work: a bootstrap this far
         // along means the launcher's handshake with this build succeeded, so it is a build worth reinstalling
         // if a later launch of a different one fails here.
-        void recordStartedVersion(CLIENT_APP_VERSION);
+        void recordStartedVersion(buildIdentity.r3Version);
         clearStartupRecovery();
       }
     } catch {
@@ -2399,7 +2399,7 @@ export async function initializeBackend() {
         void lastStartedVersion().then((version) => {
           // A managed-policy offer already up always wins (resolveStartupRecoveryOffer); don't race it off the screen.
           if (generation === connectionGeneration && startupRecoveryOffer()?.kind !== "managed-policy") {
-            presentStartupRecovery(resolveStartupRecoveryOffer({ managedPolicyError: null, lastStartedVersion: version, currentVersion: CLIENT_APP_VERSION }));
+            presentStartupRecovery(resolveStartupRecoveryOffer({ managedPolicyError: null, lastStartedVersion: version, currentVersion: buildIdentity.r3Version }));
           }
         });
       }
