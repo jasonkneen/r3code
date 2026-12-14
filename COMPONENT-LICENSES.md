@@ -132,6 +132,26 @@ Thread and group contracts, fork rules, sidebar ordering, Labs labels and settin
 - `t3ui/pages/settings/settingsSync.ts`
 - `t3ui/store.ts`
 
+### File attachments
+
+Route-specific upload limits, streaming, claims and compatible size fields from `chatAttachment.ts`, `assets.ts`, `environment.ts`, server HTTP and WebSocket handlers, and client runtime attachment rules.
+
+- `server-rs/src/attachment_asset.rs`
+- `server-rs/src/attachment_http.rs`
+- `server-rs/src/attachment_http/direct_tests.rs`
+- `server-rs/src/attachment_http/space.rs`
+- `server-rs/src/attachment_store.rs`
+- `server-rs/src/attachment_store/contract.rs`
+- `server-rs/src/attachment_store/large_tests.rs`
+- `server-rs/src/auth_http.rs`
+- `server-rs/src/http_server.rs`
+- `t3ui/attachmentPipeline.test.ts`
+- `t3ui/backend/attachments.ts`
+- `t3ui/components/composer/attachmentIntake.ts`
+- `t3ui/components/thread/MessageMedia.tsx`
+- `t3ui/components/thread/mediaLayout.ts`
+- `t3ui/largeAttachments.test.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.

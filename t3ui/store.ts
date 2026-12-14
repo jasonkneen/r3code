@@ -17,7 +17,7 @@ import { clientDefaults, defaultOfSetting, scopeOfSetting, settingOverrides, val
 import { emptyProviderState, foldProviderThreadItem, observeThreadItem, providerState, providerTurnEnded, readActiveRun, resetThreadProviderState, restoreThreadProviderState, type ProviderState } from "./components/composer/threadProviderState";
 import { activityFromTurnItem, type ActivityFields } from "./components/thread/timeline/ingestActivity";
 import { overlaySubagent } from "./components/thread/timeline/subagents";
-import { activeRun, createStableMessageList, deriveWorking, itemTextOmitted, mergeItemMessage, mergeTranscriptItem, messageFromTurnItem, runlessSubagentWork } from "./components/thread/timeline/ingest";
+import { activeRun, createStableMessageList, deriveWorking, itemTextOmitted, mergeItemMessage, mergeTranscriptItem, messageFromTurnItem as ingestTurnMessage, runlessSubagentWork } from "./components/thread/timeline/ingest";
 import { deriveThreadTitleSeed, sendTitleFallbackLabels } from "./components/composer/threadTitleSeed";
 import { ATTACHMENT_UPLOAD_COULD_NOT_START, ATTACHMENT_UPLOAD_FAILED, attachmentUploadRejected, attachmentsToReleaseOnUploadCapabilityLoss, fileAttachmentTooLargeMessage } from "./components/composer/attachmentIntake";
 import { nextTurnSettingsCommands } from "./components/composer/nextTurnSettings";
@@ -60,8 +60,8 @@ import { latestThreadOf } from "./components/sidebar/threadSort";
 import { parseWorkspaceRefs } from "./components/thread/workspaceRefs";
 import { isInteractionMode, isRuntimeMode, RUNTIME_MODES, validWorkspaceStrategy } from "./backend/launch";
 import type { RuntimeMode, InteractionMode, WorkspaceStrategy } from "./backend/launch";
-import { attachmentFileFromPath, attachmentMimeType, attachmentUploadUrl, progressUploadBody, videoMimeType, IMAGE_TYPES, MAX_ATTACHMENT_COUNT, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from "./backend/attachments";
-import type { AttachmentCapabilities, DraftAttachment } from "./backend/attachments";
+import { attachmentFileFromPath, attachmentMimeType, attachmentUploadLimit, attachmentUploadUrl, progressUploadBody, videoMimeType, IMAGE_TYPES, MAX_ATTACHMENT_COUNT, MAX_DIRECT_FILE_BYTES, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from "./backend/attachments";
+import type { AttachmentCapabilities, AttachmentFileSystem, DraftAttachment, RangedAttachment } from "./backend/attachments";
 import { readFile, readdir, stat } from "fs/promises";
 import { join } from "path";
 import { homedir } from "os";
@@ -456,24 +456,38 @@ function messageItemIndex(items: Record<string, unknown>[]): Map<unknown, Record
 
 /** Composer text per thread. A new draft starts empty, so it stays out of the sidebar. */
 const draftsByThread = signal<Record<string, string>>({});
-interface InternalAttachment extends DraftAttachment { file?: File; uploadedId?: string; /** ChatImageAttachment.source: a SnapShot's window (SnapShotCoordinator deliverSnapShot). */ source?: unknown }
+interface InternalAttachment extends DraftAttachment { file?: File; rangeFile?: RangedAttachment; uploadedId?: string; /** ChatImageAttachment.source: a SnapShot's window (SnapShotCoordinator deliverSnapShot). */ source?: unknown }
 const attachmentDrafts = signal<Record<string, InternalAttachment[]>>({});
-const reportedAttachmentCapabilities = signal<AttachmentCapabilities>({ supported: false, files: false, maxCount: MAX_ATTACHMENT_COUNT,
-  maxImageBytes: MAX_IMAGE_BYTES, maxFileBytes: MAX_FILE_BYTES, maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES });
+const reportedAttachmentCapabilities = signal<{ endpoint: string; supported: boolean; files: Record<string, unknown> | null } | null>(null);
+let attachmentTestIO: { files: AttachmentFileSystem; fetch: typeof fetch } | null = null;
+/** Stand-ins for the host's optional range operation and the upload transport in headless tests. */
+export function setAttachmentIOForTest(io: typeof attachmentTestIO) { attachmentTestIO = io; }
 const attachmentControllers = new Map<string, AbortController>();
 const attachmentOperations = new Map<string, object>();
 
-export const attachmentCapabilities = () => reportedAttachmentCapabilities();
-/** attachmentUploadsCapabilityKnown: the environment has reported its capabilities since this connection began. */
-const attachmentCapabilitiesKnownSignal = signal(false);
-export const attachmentCapabilitiesKnown = () => attachmentCapabilitiesKnownSignal();
+/** attachmentUploadsCapabilityKnown: an earlier socket's peer check never authorizes a new upload. */
+export const attachmentCapabilitiesKnown = () => reportedAttachmentCapabilities()?.endpoint === connectionUrl();
+function attachmentCapabilitiesFor(threadId: string | null): AttachmentCapabilities {
+  const offer = reportedAttachmentCapabilities();
+  const supported = offer?.supported === true && offer.endpoint === connectionUrl();
+  let maxFileBytes = offer ? attachmentUploadLimit(offer.endpoint, offer.files, savedEnvironments(), attachmentTestIO?.files) : MAX_FILE_BYTES;
+  if (maxFileBytes > MAX_FILE_BYTES) {
+    const id = threadId?.split("\u0000")[0];
+    const thread = id ? threadById(id) : undefined;
+    // createUploadUrl is unscoped: never use the primary socket's peer check to upload a saved session's file.
+    if (!supported || backendStatus() !== "connected" || (id && parseScopedKey(id)) || thread?.environmentId || parseScopedKey(thread?.projectId ?? "")) maxFileBytes = MAX_FILE_BYTES;
+  }
+  return { supported, files: supported && maxFileBytes > 0, maxFileBytes, maxCount: MAX_ATTACHMENT_COUNT,
+    maxImageBytes: MAX_IMAGE_BYTES, maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES };
+}
+export const attachmentCapabilities = () => attachmentCapabilitiesFor(scopeId());
 /** chatViewSend.ts prepareTurnAttachments: a server that reports no `attachmentUploads` takes images inline as data URLs,
  * stored at send time by `assets.persistChatAttachments` (operations/commands.ts persistAttachments). */
 export const attachmentsUseDataUrls = () => backendStatus() === "connected" && attachmentCapabilitiesKnown() && !attachmentCapabilities().supported;
 export const isSending = () => { const id = openThreadId(); return id ? sendingThreadIds().includes(id) : false; };
 export const draftAttachments = (): DraftAttachment[] => {
   const id = openThreadId();
-  return id ? (attachmentDrafts()[id] ?? []).map(({ file: _file, uploadedId: _uploadedId, ...item }) => item) : [];
+  return id ? (attachmentDrafts()[id] ?? []).map(({ file: _file, rangeFile: _rangeFile, uploadedId: _uploadedId, ...item }) => item) : [];
 };
 /** The bytes behind a staged attachment, for its thumbnail; absent once a draft is restored from disk. */
 export const draftAttachmentFile = (attachmentId: string): File | undefined => {
@@ -486,7 +500,8 @@ export function findDraftAttachmentByContextId(contextId: string, onlyOutside: s
   for (const [threadId, items] of Object.entries(attachmentDrafts())) {
     if (threadId === onlyOutside) continue;
     const found = items.find((item) => attachmentContextId(item.kind, item.id) === contextId);
-    if (found && (found.file || found.uploadedId)) return { name: found.name, mimeType: found.mimeType, sizeBytes: found.sizeBytes, file: found.file, uploadedId: found.uploadedId };
+    // Cross-draft paste imports a Blob, not a path. Do not fetch a streamed file back into memory.
+    if (found && found.sizeBytes <= MAX_FILE_BYTES && (found.file || found.uploadedId)) return { name: found.name, mimeType: found.mimeType, sizeBytes: found.sizeBytes, file: found.file, uploadedId: found.uploadedId };
   }
   return undefined;
 }
@@ -1892,7 +1907,7 @@ function saveDraftStates() {
   rememberDraftState();
   const serializable = Object.fromEntries([...draftsByEnvironment].map(([endpoint, state]) => [endpoint, {
     ...state, attachments: Object.fromEntries(Object.entries(state.attachments).map(([threadId, items]) => [threadId,
-      items.map(({ file: _file, ...item }) => item)])),
+      items.map(({ file: _file, rangeFile: _rangeFile, ...item }) => item)])),
   }]));
   void Storage.setItem("draftStates", JSON.stringify(withDraftVersion(serializable))).catch(reportError);
 }
@@ -1995,9 +2010,7 @@ function clearEnvironment() {
   threadErrors.set({});
   draftsByThread.set({});
   attachmentDrafts.set({});
-  attachmentCapabilitiesKnownSignal.set(false);
-  reportedAttachmentCapabilities.set({ supported: false, files: false, maxCount: MAX_ATTACHMENT_COUNT,
-    maxImageBytes: MAX_IMAGE_BYTES, maxFileBytes: MAX_FILE_BYTES, maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES });
+  reportedAttachmentCapabilities.set(null);
   optionsByThread.set({});
   serverOptionsByThread.set({});
   supportedModesByProvider.set({});
@@ -2037,6 +2050,8 @@ export function configureBackend(value: string, pairingToken = "", options?: { i
   }
   const previousEndpoint = connectionUrl();
   if (endpoint !== localBootstrapEndpoint) localServerEngineSignal.set(null);
+  // Cache interrupted range uploads as ready, even when reconnecting immediately to this same URL.
+  releaseUnpersistedUploads((item) => !!item.rangeFile);
   draftsByEnvironment.set(previousEndpoint, {
     drafts: draftsByThread(), threads: unpromoted(), selectedId: openThreadId(), options: optionsByThread(), attachments: attachmentDrafts(),
   });
@@ -2250,6 +2265,8 @@ export function orchestrationProtocolCompatibilityError(descriptor: Record<strin
 function scheduleReconnect(endpoint: string, generation: number) {
   if (generation !== connectionGeneration || !bearerToken) return;
   connectionStatus.set("connecting");
+  reportedAttachmentCapabilities.set(null);
+  releaseUnpersistedUploads((item) => !!item.rangeFile);
   const delay = reconnectLadder.nextDelay();
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(() => void connectEnvironment(endpoint, generation), delay);
@@ -2476,6 +2493,8 @@ let pullRequestRouter: ((method: string, payload: unknown, options?: { timeoutMs
 /** client-runtime pullRequestRouting.ts: every pullRequests.* call goes through the router once it is installed. */
 export function setPullRequestRouter(router: typeof pullRequestRouter) { pullRequestRouter = router; }
 export function requestBackend(method: string, payload: unknown, options?: { timeoutMs?: number }): Promise<unknown> {
+  // Serialize chat files only at the RPC boundary. Upload tickets and optimistic/queued messages use real sizes.
+  if (method === "orchestration.dispatchCommand" || method === "orchestration.launchThread") payload = chatAttachmentsOnWire(payload);
   if (requestOverrideForTest) return requestOverrideForTest(method, payload);
   if (pullRequestRouter && method.startsWith("pullRequests.")) return pullRequestRouter(method, payload, options);
   return requestBackendUnrouted(method, payload, options);
@@ -2747,19 +2766,40 @@ export async function refreshProviderWorkspaceSnapshot(instanceId: string, cwd: 
   return fresh;
 }
 
+/** ChatFileAttachment keeps sizeBytes readable by older clients. Composer context records have no such cap. */
+function chatAttachmentsOnWire(payload: unknown): unknown {
+  const command = record(payload);
+  if (!command) return payload;
+  const encode = (value: unknown) => {
+    const file = record(value);
+    return file?.type === "file" && typeof file.sizeBytes === "number" && file.sizeBytes > MAX_FILE_BYTES
+      ? { ...file, sizeBytes: MAX_FILE_BYTES, fullSizeBytes: file.sizeBytes } : value;
+  };
+  const initial = record(command.initialMessage);
+  if (initial && Array.isArray(initial.attachments)) return { ...command, initialMessage: { ...initial, attachments: initial.attachments.map(encode) } };
+  if (Array.isArray(command.attachments)) return { ...command, attachments: command.attachments.map(encode) };
+  const questions = record(command.attachmentsByQuestionId);
+  if (questions) return { ...command, attachmentsByQuestionId: Object.fromEntries(Object.entries(questions).map(([id, list]) => [id, Array.isArray(list) ? list.map(encode) : list])) };
+  return payload;
+}
+
+/** A question's attachments move between the thread key and its question bucket while they upload. */
+function attachmentOwner(all: Record<string, InternalAttachment[]>, threadId: string, id: string): string {
+  if (all[threadId]?.some((item) => item.id === id)) return threadId;
+  const base = threadId.split("\u0000")[0];
+  return Object.keys(all).find((key) => (key === base || key.startsWith(`${base}\u0000`)) && all[key].some((item) => item.id === id)) ?? threadId;
+}
+
 function attachmentFor(endpoint: string, generation: number, threadId: string, id: string): InternalAttachment | undefined {
   const all = generation === connectionGeneration && endpoint === connectionUrl()
     ? attachmentDrafts() : draftsByEnvironment.get(endpoint)?.attachments;
-  return all?.[threadId]?.find((item) => item.id === id);
+  return all?.[attachmentOwner(all, threadId, id)]?.find((item) => item.id === id);
 }
 
 function updateAttachment(endpoint: string, generation: number, threadId: string, id: string, patch: Partial<InternalAttachment>) {
   if (generation === connectionGeneration && endpoint === connectionUrl()) {
     attachmentDrafts.update((all) => {
-      // A question's attachments move between the thread key and its question bucket while they upload.
-      const base = threadId.split("\u0000")[0];
-      const owner = (all[threadId] ?? []).some((item) => item.id === id) ? threadId
-        : Object.keys(all).find((candidate) => (candidate === base || candidate.startsWith(`${base}\u0000`)) && all[candidate].some((item) => item.id === id)) ?? threadId;
+      const owner = attachmentOwner(all, threadId, id);
       return { ...all, [owner]: (all[owner] ?? []).map((item) => item.id === id ? { ...item, ...patch } : item) };
     });
     scheduleDraftSave();
@@ -2816,10 +2856,16 @@ export function markBackgroundSend(id: string): void { backgroundSendIds.add(id)
 /** composerDraftStore.ts composerFileDedupKey. */
 export const composerFileDedupKey = (file: { mimeType: string; sizeBytes: number; name: string }) => `${file.mimeType}\u0000${file.sizeBytes}\u0000${file.name}`;
 
-export async function addAttachment(file: File, extra: { source?: unknown } = {}): Promise<void> {
+export function addAttachment(file: File, extra: { source?: unknown } = {}): Promise<void> {
+  return stageAttachment({ file }, extra);
+}
+
+async function stageAttachment(input: { file: File } | { rangeFile: RangedAttachment }, extra: { source?: unknown }): Promise<void> {
+  const file = "file" in input ? input.file : input.rangeFile;
   const threadId = scopeId();
   if (!threadId) throw new Error("Open a thread before attaching a file");
-  const name = file.name.trim();
+  // A drag source may supply a full path as the name. Only its last component belongs in a chip or chat record.
+  const name = file.name.split(/[\\/]/).pop()!.trim();
   // composerFileAttachmentMimeType: a video keeps its video type even when the source gave none or a generic one.
   const mimeType = videoMimeType({ name, mimeType: file.type }) ?? attachmentMimeType(name, file.type);
   const kind = IMAGE_TYPES.includes(mimeType) ? "image" : "file";
@@ -2836,9 +2882,10 @@ export async function addAttachment(file: File, extra: { source?: unknown } = {}
   if (current.length >= caps.maxCount) throw new Error(`A message can have at most ${caps.maxCount} attachments`);
   // useComposerAttachmentIntake's file refusals, in its order and copy.
   if (kind === "file" && backendStatus() === "connected" && (!caps.supported || !caps.files)) throw new Error("This server does not support file attachments.");
-  if (kind === "file" && (!Number.isFinite(file.size) || file.size <= 0)) throw new Error(`'${name}' is empty or could not be read.`);
-  if (kind === "file" && file.size > Math.min(MAX_FILE_BYTES, backendStatus() === "connected" ? caps.maxFileBytes : MAX_FILE_BYTES)) throw new Error(fileAttachmentTooLargeMessage(name, Math.min(MAX_FILE_BYTES, backendStatus() === "connected" ? caps.maxFileBytes : MAX_FILE_BYTES)));
-  if (!Number.isFinite(file.size) || file.size < 1 || file.size > (kind === "image" ? MAX_IMAGE_BYTES : MAX_FILE_BYTES)) throw new Error(kind === "image" ? "Images must be between 1 byte and 10 MiB" : "Files must be between 1 byte and 50 MiB");
+  if (kind === "file" && (!Number.isSafeInteger(file.size) || file.size <= 0)) throw new Error(`'${name}' is empty or could not be read.`);
+  const limit = Math.min("rangeFile" in input ? MAX_DIRECT_FILE_BYTES : MAX_FILE_BYTES, backendStatus() === "connected" ? caps.maxFileBytes : MAX_FILE_BYTES);
+  if (kind === "file" && file.size > limit) throw new Error(fileAttachmentTooLargeMessage(name, limit));
+  if (kind === "image" && (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_IMAGE_BYTES)) throw new Error("Images must be between 1 byte and 10 MiB");
   if (kind === "image" && current.filter((item) => item.kind === "image").reduce((sum, item) => sum + item.sizeBytes, file.size) > caps.maxTotalImageBytes) throw new Error("Images can total up to 80 MiB per message");
   if (backendStatus() === "connected" && !(kind === "image" && attachmentsUseDataUrls()) && (!caps.supported || (kind === "file" && (!caps.files || file.size > caps.maxFileBytes)))) {
     throw new Error(kind === "file" ? "This environment does not support this file attachment" : "This environment does not support attachment uploads");
@@ -2847,15 +2894,15 @@ export async function addAttachment(file: File, extra: { source?: unknown } = {}
   if (kind === "file") {
     const duplicate = current.find((item) => item.kind === "file" && composerFileDedupKey(item) === composerFileDedupKey({ mimeType, sizeBytes: file.size, name }));
     if (duplicate) {
-      if (duplicate.file || duplicate.uploadedId) return;
-      attachmentDrafts.update((all) => ({ ...all, [threadId]: (all[threadId] ?? []).map((item) => (item.id === duplicate.id ? { ...item, file, status: "ready", error: undefined } : item)) }));
+      if (duplicate.file || duplicate.rangeFile || duplicate.uploadedId) return;
+      attachmentDrafts.update((all) => ({ ...all, [threadId]: (all[threadId] ?? []).map((item) => (item.id === duplicate.id ? { ...item, ...input, status: "ready", error: undefined } : item)) }));
       scheduleDraftSave();
       if (backendStatus() === "connected") await uploadAttachment(threadId, duplicate.id);
       return;
     }
   }
   const id = `attachment-${crypto.randomUUID()}`;
-  attachmentDrafts.update((all) => ({ ...all, [threadId]: [...(all[threadId] ?? []), { id, name, mimeType, sizeBytes: file.size, kind, status: "ready", file, ...(extra.source !== undefined && kind === "image" ? { source: extra.source } : {}) }] }));
+  attachmentDrafts.update((all) => ({ ...all, [threadId]: [...(all[threadId] ?? []), { id, name, mimeType, sizeBytes: file.size, kind, status: "ready", ...input, ...(extra.source !== undefined && kind === "image" ? { source: extra.source } : {}) }] }));
   // insertAttachmentReferences: the attachment shows as an inline chip in the prompt (appended at its end here). An image gets one only
   // when the prompt already has text of its own or a question is being answered (imageAttachmentsGetChips); a file always does.
   const imageGetsChip = kind === "image" && (threadUserInputsFor(threadId).length > 0 || stripInlineContextReferences(draftsByThread()[threadId] ?? "").trim().length > 0);
@@ -2869,9 +2916,10 @@ export async function addAttachmentPath(path: string, extra: { source?: unknown 
   const scoped = scopeOverride !== null;
   const generation = connectionGeneration;
   if (!path.trim()) throw new Error("Enter a local file path");
-  const file = await attachmentFileFromPath(path);
+  const caps = attachmentCapabilitiesFor(id);
+  const file = await attachmentFileFromPath(path, caps.files ? caps.maxFileBytes : MAX_FILE_BYTES, attachmentTestIO?.files);
   if (generation !== connectionGeneration || (!scoped && id !== openThreadId())) throw new Error("The thread changed while reading the file; attach it again");
-  await withThreadScope(scoped ? id : null, () => addAttachment(file, extra));
+  await withThreadScope(scoped ? id : null, () => stageAttachment("readRange" in file ? { rangeFile: file } : { file }, extra));
 }
 
 export async function retryAttachment(id: string): Promise<void> {
@@ -2886,15 +2934,16 @@ async function uploadAttachment(threadId: string, id: string): Promise<void> {
   const item = attachmentFor(endpoint, generation, threadId, id);
   if (!item) throw new Error("Attachment is no longer in this draft");
   if (item.status === "uploading") return;
-  const caps = attachmentCapabilities();
+  const caps = attachmentCapabilitiesFor(threadId);
   if (backendStatus() !== "connected" || !caps.supported || (item.kind === "file" && (!caps.files || item.sizeBytes > caps.maxFileBytes))) {
     throw new Error("Connect an environment that supports this attachment");
   }
-  if (!item.file && !item.uploadedId) throw new Error("Choose this file again to retry the upload");
+  const file = item.file ?? item.rangeFile;
+  if (!file && !item.uploadedId) throw new Error("Choose this file again to retry the upload");
   const operation = {};
   attachmentOperations.set(id, operation);
   const currentOperation = () => attachmentOperations.get(id) === operation;
-  if (!item.file && item.uploadedId) {
+  if (!file && item.uploadedId) {
     updateAttachment(endpoint, generation, threadId, id, { status: "uploading", error: undefined });
     try {
       const verified = record(await requestBackend("assets.createUrl", { resource: { _tag: "attachment", attachmentId: item.uploadedId } }));
@@ -2910,8 +2959,12 @@ async function uploadAttachment(threadId: string, id: string): Promise<void> {
       if (currentOperation()) attachmentOperations.delete(id);
     }
   }
-  if (!item.file) throw new Error("Choose this file again to retry the upload");
+  if (!file) throw new Error("Choose this file again to retry the upload");
   const controller = new AbortController();
+  const live = () => currentOperation() && !controller.signal.aborted && generation === connectionGeneration && endpoint === connectionUrl() &&
+    !!attachmentFor(endpoint, generation, threadId, id) && (!item.rangeFile || item.sizeBytes <= attachmentCapabilitiesFor(threadId).maxFileBytes);
+  let readError: string | undefined;
+  let complete = false;
   attachmentControllers.set(id, controller);
   updateAttachment(endpoint, generation, threadId, id, { status: "uploading", error: undefined, progress: 0 });
   let uploadedId: string | undefined;
@@ -2924,27 +2977,32 @@ async function uploadAttachment(threadId: string, id: string): Promise<void> {
     } catch { throw new Error(ATTACHMENT_UPLOAD_COULD_NOT_START); }
     if (!minted || typeof minted.attachmentId !== "string" || typeof minted.relativeUrl !== "string") throw new Error(ATTACHMENT_UPLOAD_COULD_NOT_START);
     uploadedId = minted.attachmentId;
-    if (!currentOperation() || generation !== connectionGeneration || !attachmentFor(endpoint, generation, threadId, id) || controller.signal.aborted) throw new Error("Attachment upload cancelled");
+    if (!live()) throw new Error("Attachment upload cancelled");
     const url = attachmentUploadUrl(endpoint, minted.relativeUrl);
     let response: Response;
     try {
       // attachmentUploadQueue uploadBytes: progress on the tile while the bytes go up (streamed body).
-      const body = progressUploadBody(item.file, (progress) => {
-        if (currentOperation() && !controller.signal.aborted) updateAttachment(endpoint, generation, threadId, id, { progress });
-      });
-      response = await fetch(url, { method: "POST", headers: { "content-type": item.mimeType }, body, duplex: "half", redirect: "error", signal: controller.signal });
-    } catch { throw new Error(ATTACHMENT_UPLOAD_FAILED); }
+      const body = progressUploadBody(file, (progress) => {
+        complete = progress === 1;
+        if (live()) updateAttachment(endpoint, generation, threadId, id, { progress });
+      }, { signal: controller.signal, live, onReadError: (message) => { readError = message; } });
+      response = await (attachmentTestIO?.fetch ?? fetch)(url, { method: "POST", headers: { "content-type": item.mimeType }, body, duplex: "half", redirect: "error", signal: controller.signal });
+    } catch { throw new Error(item.rangeFile && readError ? readError : ATTACHMENT_UPLOAD_FAILED); }
     if (!response.ok) throw new Error(attachmentUploadRejected(response.status));
-    if (!currentOperation() || generation !== connectionGeneration || !attachmentFor(endpoint, generation, threadId, id) || controller.signal.aborted) throw new Error("Attachment upload cancelled");
-    updateAttachment(endpoint, generation, threadId, id, { status: "uploaded", uploadedId, error: undefined });
+    if (item.rangeFile && !complete) throw new Error(ATTACHMENT_UPLOAD_FAILED);
+    if (!live()) throw new Error("Attachment upload cancelled");
+    updateAttachment(endpoint, generation, threadId, id, { status: "uploaded", uploadedId, rangeFile: undefined, error: undefined });
   } catch (error) {
     if (uploadedId && generation === connectionGeneration && backendStatus() === "connected") {
       void requestBackend("attachments.delete", { attachmentId: uploadedId }).catch(() => {});
     }
     const message = error instanceof Error ? error.message : "Attachment upload failed";
-    if (currentOperation()) updateAttachment(endpoint, generation, threadId, id, { status: generation === connectionGeneration ? "failed" : "ready", error: message });
+    if (currentOperation()) updateAttachment(endpoint, generation, threadId, id, readError && item.rangeFile
+      ? { status: "failed", rangeFile: undefined, error: "Choose this file again to retry the upload." }
+      : { status: generation === connectionGeneration ? "failed" : "ready", error: message });
     throw new Error(message);
   } finally {
+    if (!complete) controller.abort();
     if (attachmentControllers.get(id) === controller) attachmentControllers.delete(id);
     if (currentOperation()) attachmentOperations.delete(id);
   }
@@ -3075,19 +3133,21 @@ function handleConfigEvent(value: unknown) {
     serverBrowserCapability.set(caps?.serverBrowser === true);
     workspaceSnapshotsOnDemandCapability = caps?.providerWorkspaceSnapshotsOnDemand === true;
     const files = record(caps?.fileAttachments);
-    const fileLimit = typeof files?.maxUploadBytes === "number" && files.maxUploadBytes > 0 ? Math.min(files.maxUploadBytes, MAX_FILE_BYTES) : 0;
-    reportedAttachmentCapabilities.set({ supported: caps?.attachmentUploads === true, files: caps?.attachmentUploads === true && fileLimit > 0,
-      maxCount: MAX_ATTACHMENT_COUNT, maxImageBytes: MAX_IMAGE_BYTES, maxFileBytes: fileLimit, maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES });
-    attachmentCapabilitiesKnownSignal.set(true);
+    reportedAttachmentCapabilities.set({ endpoint: connectionUrl(), supported: caps?.attachmentUploads === true, files });
+    const fileLimit = attachmentCapabilitiesFor(null).maxFileBytes;
     if (caps?.attachmentUploads === true) {
       // ChatComposer's invalidFiles: a file over the reported limit (or any file when files are not offered) loses its in-flight upload.
       releaseUnpersistedUploads((item) => item.kind === "file" && (fileLimit === 0 || item.sizeBytes > fileLimit));
       for (const [threadId, items] of Object.entries(attachmentDrafts())) for (const item of items) {
         if (item.status === "ready" && item.uploadedId && !item.file) void uploadAttachment(threadId, item.id).catch(() => {});
         // Released on an earlier capability loss (or staged while the server was unreachable): upload again from its bytes.
-        else if (item.status === "ready" && item.file && !item.uploadedId && !attachmentControllers.has(item.id) && (item.kind === "image" || (fileLimit > 0 && item.sizeBytes <= fileLimit))) void uploadAttachment(threadId, item.id).catch(() => {});
+        else if (item.status === "ready" && (item.file || item.rangeFile) && !item.uploadedId && !attachmentControllers.has(item.id) && (item.kind === "image" || (fileLimit > 0 && item.sizeBytes <= fileLimit))) void uploadAttachment(threadId, item.id).catch(() => {});
       }
     } else releaseUnpersistedUploads();
+  } else if (event.type === "snapshot") {
+    // A full replacement without an environment cannot carry forward the old direct-route grant.
+    reportedAttachmentCapabilities.set(null);
+    releaseUnpersistedUploads((item) => !!item.rangeFile);
   }
   if (!Array.isArray(config.providers)) return;
   const available: AvailableModel[] = [];
@@ -3607,17 +3667,30 @@ function keepTurnItemFields(current: Message, incoming: Message): Message {
   return { ...incoming, ...kept };
 }
 
+function readChatAttachments(value: unknown) {
+  return Array.isArray(value) ? value.map(record).flatMap((item) => {
+    if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.mimeType !== "string" ||
+      typeof item.sizeBytes !== "number" || typeof item.type !== "string") return [];
+    const source = record(item.source)?._tag;
+    const full = item.fullSizeBytes;
+    const sizeBytes = item.type === "file" && typeof full === "number" && Number.isSafeInteger(full) && full > MAX_FILE_BYTES && full <= MAX_DIRECT_FILE_BYTES ? full : item.sizeBytes;
+    return [{ id: item.id, name: item.name, mimeType: item.mimeType, sizeBytes, type: item.type, ...(typeof source === "string" ? { source } : {}) }];
+  }) : [];
+}
+
+/** The transcript can receive only a turn item, without a corresponding message.updated record. */
+function messageFromTurnItem(item: Record<string, unknown>): Message | null {
+  const message = ingestTurnMessage(item);
+  if (message && message.attachments?.length) message.attachments = readChatAttachments(item.attachments);
+  return message;
+}
+
 export function readMessage(value: unknown): Message | null {
   const message = record(value);
   if (!message || typeof message.id !== "string" || typeof message.text !== "string" || (message.role !== "user" && message.role !== "assistant")) return null;
   // A message that carries a notification (T3 Code restarted and resumed this turn) is shown as its notification turn item, never as a bubble.
   if (message.role === "user" && record(message.notification)) return null;
-  const attachments = Array.isArray(message.attachments) ? message.attachments.map(record).flatMap((item) => {
-    if (!item || typeof item.id !== "string" || typeof item.name !== "string" || typeof item.mimeType !== "string" ||
-      typeof item.sizeBytes !== "number" || typeof item.type !== "string") return [];
-    const source = record(item.source)?._tag;
-    return [{ id: item.id, name: item.name, mimeType: item.mimeType, sizeBytes: item.sizeBytes, type: item.type, ...(typeof source === "string" ? { source } : {}) }];
-  }) : [];
+  const attachments = readChatAttachments(message.attachments);
   const taskIds = record(message.delegatedCompletion)?.taskIds;
   const delegatedCompletionTaskIds = Array.isArray(taskIds) ? taskIds.filter((id): id is string => typeof id === "string") : [];
   return { id: message.id, role: message.role, body: message.text, order: timestamp(message.createdAt), streaming: message.streaming === true, attachments, ...(message.context ? { context: message.context } : {}), ...(delegatedCompletionTaskIds.length ? { delegatedCompletionTaskIds } : {}) };
@@ -3872,7 +3945,7 @@ function patchThreadPullRequest(thread: ReturnType<typeof record>, payload: unkn
   const repository = link.repository.toLowerCase();
   const index = thread.pullRequests.findIndex((value) => {
     const current = record(value);
-    return current?.source !== "stack-dismissed" && current?.number === link.number
+    return current !== null && current.source !== "stack-dismissed" && current.number === link.number
       && typeof current.host === "string" && current.host.toLowerCase() === host
       && typeof current.repository === "string" && current.repository.toLowerCase() === repository;
   });
@@ -4619,7 +4692,7 @@ export function threadActiveRunIdFor(threadId: string): string | null {
 export const composerDraftFor = (threadId: string) => draftsByThread()[threadId] ?? "";
 export const isSendingFor = (threadId: string) => sendingThreadIds().includes(threadId);
 export const draftAttachmentsFor = (threadId: string): DraftAttachment[] =>
-  (attachmentDrafts()[threadId] ?? []).map(({ file: _file, uploadedId: _uploadedId, ...item }) => item);
+  (attachmentDrafts()[threadId] ?? []).map(({ file: _file, rangeFile: _rangeFile, uploadedId: _uploadedId, ...item }) => item);
 export const draftAttachmentFileFor = (threadId: string, attachmentId: string): File | undefined =>
   attachmentDrafts()[threadId]?.find((item) => item.id === attachmentId)?.file;
 /** The server's id for an uploaded draft attachment (a file preview reads it back through the signed-asset route). */
