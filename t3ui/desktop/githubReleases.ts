@@ -1,12 +1,8 @@
-// R3 Code has no auto-updater: the app is ad-hoc signed and not notarized, so a silent download+install is
-// intentionally absent (intentional product decision). This module only answers
-// "is a newer release published on GitHub" for updateCheck.ts; it never downloads, verifies or runs an installer.
-// The only follow-on action offered anywhere is opening the release page in the browser.
+// R3 only checks for releases and opens their GitHub page. The client never
+// downloads, verifies or runs an installer automatically.
 import { compareVersions } from "../components/composer/modelPickerNotices";
 import type { UpdateChannel } from "../pages/settings/updateTrackSwitch";
 
-/** This fork's own repo (confirmed from `git remote -v` origin), not the upstream pingdotgg/t3code releases page
- * linked from startupRecovery.ts, which is an unrelated "no updater, go reinstall by hand" offer. */
 export const UPDATE_REPO = "jasonkneen/r3code";
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${UPDATE_REPO}/releases`;
 export const GITHUB_RELEASES_PAGE = `https://github.com/${UPDATE_REPO}/releases`;

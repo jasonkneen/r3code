@@ -262,6 +262,14 @@ Web chat, pull request timeline, side thread controls, issue links and correspon
 - `t3ui/components/sideChat/SideChatPane.tsx`
 - `t3ui/components/thread/markdown/ChatMarkdown.tsx`
 
+### Startup recovery
+
+Startup recovery offers and corresponding UI behavior from the T3 desktop application; the download target is R3.
+
+- `t3ui/desktop/githubReleases.ts`
+- `t3ui/desktop/startupRecovery.test.ts`
+- `t3ui/desktop/startupRecovery.ts`
+
 ### Upstream assets (icons and glyphs)
 
 Extracted from the upstream app or its icon set; names and shapes are upstream's.
